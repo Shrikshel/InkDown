@@ -1,6 +1,9 @@
 .git
 .github
 .gitignore
+.env
+.env.*
+docker-compose*.yml
 .venv
 venv
 env
@@ -20,4 +23,4 @@ workspace
 tmp
 markdowns
 *.pdf
-logo.png
+logo*.png

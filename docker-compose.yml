@@ -1,21 +1,19 @@
 services:
   inkdown:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: inkdown
+    image: ${INKDOWN_IMAGE:-ghcr.io/shrikshel/inkdown:latest}
+    container_name: ${INKDOWN_CONTAINER_NAME:-inkdown}
     ports:
-      - "127.0.0.1:8484:8484"
+      - "${INKDOWN_BIND_IP:-127.0.0.1}:${INKDOWN_PORT:-8484}:8484"
     volumes:
-      - ./workspace:/workspace
-      - ./tmp:/tmp/inkdown
-      # Optional: mount host config or custom fonts
-      # - ~/.config/inkdown:/root/.config/inkdown:ro
+      - ${INKDOWN_WORKSPACE_DIR:-./workspace}:/workspace
+      - ${INKDOWN_TMP_DIR:-./tmp}:/tmp/inkdown
+      # Optional: mount host config.toml or custom fonts
+      # - ${INKDOWN_CONFIG_DIR:-~/.config/inkdown}:/root/.config/inkdown:ro
       # - /usr/share/fonts:/usr/local/share/fonts/host:ro
     environment:
       TZ: ${TZ:-UTC}
       INKDOWN_WORKSPACE: /workspace
       INKDOWN_TEMP_DIR: /tmp/inkdown
-      INKDOWN_ALLOW_DISK: "1"
+      INKDOWN_ALLOW_DISK: ${INKDOWN_ALLOW_DISK:-1}
       TMPDIR: /tmp/inkdown
-    restart: unless-stopped
+    restart: ${INKDOWN_RESTART_POLICY:-unless-stopped}

@@ -1,0 +1,5 @@
+services:
+  inkdown:
+    build:
+      context: .
+      dockerfile: Dockerfile

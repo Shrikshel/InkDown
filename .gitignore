@@ -12,6 +12,11 @@ dist/
 venv/
 env/
 
+# Local deployment environment overrides (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
 # Tooling & caches
 .pytest_cache/
 .ruff_cache/

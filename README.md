@@ -63,17 +63,70 @@ You can also invoke it without installing via `python inkdown.py ...` or `python
 
 ## Docker
 
-Start the InkDown Web UI container in the background with host bind mounts for both your workspace and temporary UI imports:
+### Quick Deploy (Copy & Paste)
 
-```bash
-docker compose up -d --build
+To deploy InkDown anywhere using the published GHCR container image without cloning the repository, save these two files in an empty directory (for example `mkdir inkdown && cd inkdown`):
+
+**`docker-compose.yml`**
+
+```yaml
+services:
+  inkdown:
+    image: ${INKDOWN_IMAGE:-ghcr.io/shrikshel/inkdown:latest}
+    container_name: ${INKDOWN_CONTAINER_NAME:-inkdown}
+    ports:
+      - "${INKDOWN_BIND_IP:-127.0.0.1}:${INKDOWN_PORT:-8484}:8484"
+    volumes:
+      - ${INKDOWN_WORKSPACE_DIR:-./workspace}:/workspace
+      - ${INKDOWN_TMP_DIR:-./tmp}:/tmp/inkdown
+    environment:
+      TZ: ${TZ:-UTC}
+      INKDOWN_WORKSPACE: /workspace
+      INKDOWN_TEMP_DIR: /tmp/inkdown
+      INKDOWN_ALLOW_DISK: ${INKDOWN_ALLOW_DISK:-1}
+      TMPDIR: /tmp/inkdown
+    restart: ${INKDOWN_RESTART_POLICY:-unless-stopped}
 ```
 
-Then open [http://127.0.0.1:8484](http://127.0.0.1:8484).
+**`.env`** (also committed as [`.env.example`](.env.example)):
 
-- **`./workspace` -> `/workspace`** (`INKDOWN_WORKSPACE`): default working directory inside the container, scanned on startup and when loading a workspace folder.
-- **`./tmp` -> `/tmp/inkdown`** (`INKDOWN_TEMP_DIR`, `TMPDIR`): bind-mounted temp directory where browser-opened `.md` files, opened folders, dropped folders, and new UI tabs are stored.
-- **`127.0.0.1:8484:8484` + `INKDOWN_ALLOW_DISK=1`**: publishes the container strictly to host loopback while allowing the container (`--host 0.0.0.0`) to browse/import/save inside the mounted folders (also available via `--allow-disk-access`).
+```dotenv
+INKDOWN_IMAGE=ghcr.io/shrikshel/inkdown:latest
+INKDOWN_CONTAINER_NAME=inkdown
+INKDOWN_RESTART_POLICY=unless-stopped
+
+INKDOWN_BIND_IP=127.0.0.1
+INKDOWN_PORT=8484
+
+INKDOWN_WORKSPACE_DIR=./workspace
+INKDOWN_TMP_DIR=./tmp
+
+INKDOWN_ALLOW_DISK=1
+TZ=UTC
+```
+
+Log in to GHCR (if the package is private), create your host directories so they match your user permissions, and start InkDown:
+
+```bash
+echo "$GHCR_TOKEN" | docker login ghcr.io -u YOUR_GITHUB_USERNAME --password-stdin
+mkdir -p workspace tmp
+docker compose up -d
+```
+
+Then open [http://127.0.0.1:8484](http://127.0.0.1:8484) (or your configured `INKDOWN_BIND_IP:INKDOWN_PORT`).
+
+- **`INKDOWN_WORKSPACE_DIR` -> `/workspace`** (`INKDOWN_WORKSPACE`): default directory scanned on startup and when loading a workspace folder.
+- **`INKDOWN_TMP_DIR` -> `/tmp/inkdown`** (`INKDOWN_TEMP_DIR`, `TMPDIR`): bind-mounted temp directory where browser-opened `.md` files, opened folders, dropped folders, and new UI tabs are stored.
+- **`INKDOWN_BIND_IP` + `INKDOWN_ALLOW_DISK=1`**: binds container port `8484` on `127.0.0.1` by default (switch to `0.0.0.0` in `.env` for LAN access) while allowing the container (`--host 0.0.0.0`) to browse/import/save inside mounted folders (also available via `--allow-disk-access`).
+
+### Build locally from source
+
+If deploying from a local clone instead of pulling from GHCR:
+
+```bash
+cp .env.example .env
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
 
 ### Running CLI commands inside Docker (`docker exec`)
 
@@ -102,12 +155,6 @@ docker compose run --rm inkdown /workspace/notes.md -o /workspace/notes.pdf
 
 - Because the workflow inherits the repository's `org.opencontainers.image.source` label, packages pushed from a **private repository** are private by default on GHCR.
 - Ensure **Settings → Actions → General → Workflow permissions** allows reading/writing packages if restricted by organization policy.
-- To pull from the private registry on another machine, authenticate with a GitHub PAT (`read:packages`):
-
-```bash
-echo "$GHCR_TOKEN" | docker login ghcr.io -u YOUR_GITHUB_USERNAME --password-stdin
-docker pull ghcr.io/YOUR_GITHUB_USERNAME/inkdown:latest
-```
 
 ## Frontmatter & Configuration
 
@@ -162,7 +209,9 @@ Precedence is: **CLI flags > document frontmatter > config file > built-in defau
 .github/
   workflows/docker-ghcr.yml  # CI tests + multi-arch GHCR publish workflow
 Dockerfile                   # Python 3.12 + WeasyPrint runtime container image
-docker-compose.yml           # Compose service with ./workspace and ./tmp bind mounts
+docker-compose.yml           # Copy-pasteable GHCR Compose deployment file
+docker-compose.build.yml     # Local Dockerfile build Compose override
+.env.example                 # Template environment variables for deployment (.env)
 .dockerignore                # Docker build context exclusions
 pyproject.toml               # PEP 621 package & CLI entry point metadata (`inkdown`, `id`)
 inkdown.py                   # direct script entry point
