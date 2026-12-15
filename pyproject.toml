@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inkdown"
+version = "1.0.0"
+description = "InkDown: a standalone, print-aware Markdown to PDF CLI and studio."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "Markdown-it-py[linkify]>=3.0,<4.0",
+    "mdit-py-plugins>=0.4,<1.0",
+    "Pygments>=2.17,<3.0",
+    "WeasyPrint>=62,<70",
+    "Jinja2>=3.1,<4.0",
+]
+
+[project.scripts]
+inkdown = "inkdown.cli:main"
+id = "inkdown.cli:main"
+
+[tool.setuptools]
+packages = ["inkdown"]
+
+[tool.setuptools.package-data]
+inkdown = ["templates/*.html", "styles/*.css", "web/*"]

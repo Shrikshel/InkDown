@@ -1,0 +1,5 @@
+Markdown-it-py[linkify]>=3.0,<4.0
+mdit-py-plugins>=0.4,<1.0
+Pygments>=2.17,<3.0
+WeasyPrint>=62,<70
+Jinja2>=3.1,<4.0

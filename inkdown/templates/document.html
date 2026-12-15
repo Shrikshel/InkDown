@@ -1,0 +1,3 @@
+<!doctype html>
+<html lang="en" class="{% if no_tint %}no-tint{% endif %}{% if light_code %} light-code{% endif %}"><head><meta charset="utf-8"><title>{{ title }}</title><style>{{ styles | safe }}</style></head>
+<body class="layout-{{ layout }}{% if h1_page_break %} h1-page-break{% endif %}{% if duplex %} duplex{% endif %}"><main class="document{% if columns and columns > 1 %} has-columns{% endif %}">{{ content | safe }}</main>{{ trailing | safe }}</body></html>

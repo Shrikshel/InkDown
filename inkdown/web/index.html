@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>InkDown Studio</title>
+<link rel="stylesheet" href="/studio.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>InkDown</span>
+      </div>
+      <span class="pill" id="version-badge">v1.0.0</span>
+      <span class="pill git" id="git-pill" style="display:none;" title="Inspect Git status & commit"></span>
+      <span class="pill" id="status-badge">Ready</span>
+    </div>
+
+    <div class="topbar-mid stats-bar">
+      <span class="pill" id="stat-pages">Pages: -</span>
+      <span class="pill" id="stat-words">Words: -</span>
+      <span class="pill" id="stat-read">Read: -</span>
+      <span class="pill" id="stat-theme">Theme: -</span>
+    </div>
+
+    <div class="topbar-right">
+      <div class="radio-pill" role="radiogroup" aria-label="Quick Render mode">
+        <span class="radio-title">Quick</span>
+        <label><input type="radio" name="quick-render" value="on" checked> On</label>
+        <label><input type="radio" name="quick-render" value="off"> Off</label>
+      </div>
+
+      <div class="seg" role="group" aria-label="Preview format">
+        <button id="mode-pdf" class="active" type="button">PDF</button>
+        <button id="mode-html" type="button">HTML</button>
+      </div>
+
+      <div class="seg desktop-only" role="group" aria-label="Workspace view">
+        <button id="view-split" class="active" type="button">Split</button>
+        <button id="view-write" type="button">Write</button>
+        <button id="view-preview" type="button">Preview</button>
+      </div>
+
+      <button id="toggle-files" class="ghost small desktop-only" type="button">Files</button>
+      <button id="toggle-options" class="ghost small desktop-only" type="button">Options</button>
+
+      <div class="dropdown">
+        <button id="btn-export-menu" type="button">Export &#9662;</button>
+        <div class="dropdown-menu" id="export-menu">
+          <button id="btn-download-html" type="button">Download HTML</button>
+          <button id="btn-download-md" type="button">Download Working .md</button>
+          <button id="btn-copy-toml" type="button">Copy config.toml</button>
+        </div>
+      </div>
+
+      <button id="btn-copy-cli" type="button" title="Copy full InkDown CLI command for current config">Copy CLI</button>
+      <button id="btn-print" type="button">Print</button>
+      <button id="btn-download-pdf" class="primary" type="button">Download PDF</button>
+    </div>
+  </header>
+
+  <main class="studio" id="studio" data-mobile-tab="write">
+    <!-- 1. Left: Non-destructive Workspace & Directory Drawer -->
+    <aside class="pane files-pane" id="files-pane">
+      <div class="pane-head">
+        <span class="pane-title">Workspace Copies</span>
+        <div style="display:flex; gap:4px;">
+          <button id="btn-add-doc" class="small" type="button">+ New</button>
+          <button id="btn-load-sample" class="small ghost" type="button" title="Load built-in sample">Sample</button>
+        </div>
+      </div>
+      <div class="dir-chip" id="dir-chip" style="display:none;" title="Loaded directory (edits stay in memory)">
+        <span id="dir-path-label"></span>
+      </div>
+      <div class="files-toolbar">
+        <button id="btn-open-folder" class="small" type="button" title="Browse folder with OS picker">Open Folder</button>
+        <button id="btn-open-path" class="small" type="button" title="Load disk path (keeps local images)">Load Path</button>
+        <button id="btn-upload-doc" class="small" type="button">Open .md</button>
+        <div style="display:flex; gap:4px;">
+          <button id="btn-move-up" class="small" style="flex:1;" type="button" title="Move file up">&#8593;</button>
+          <button id="btn-move-down" class="small" style="flex:1;" type="button" title="Move file down">&#8595;</button>
+        </div>
+        <input id="file-input" type="file" accept=".md,.markdown,.txt" multiple hidden>
+        <input id="folder-input" type="file" webkitdirectory directory multiple hidden>
+      </div>
+      <div class="files-search">
+        <input id="file-filter" type="text" placeholder="Filter Markdown files...">
+      </div>
+      <div class="merge-row">
+        <label class="toggle-row" style="padding:0; gap:8px;">
+          <span>Merge Checked</span>
+          <input id="opt-merge" class="switch" type="checkbox">
+        </label>
+        <button id="btn-toggle-all-merge" class="small ghost" type="button">All</button>
+      </div>
+      <div class="files-list" id="files-list"></div>
+    </aside>
+
+    <!-- 2. Center-Left: Markdown Editor -->
+    <section class="pane editor-pane">
+      <div class="snippet-bar">
+        <div class="snippet-strip no-scrollbars">
+          <button type="button" data-snippet="# Heading\n\n">H1</button>
+          <button type="button" data-snippet="**bold**">B</button>
+          <button type="button" data-snippet="```python\n# code\n```\n">Code</button>
+          <button type="button" data-snippet="> [!NOTE]\n> Callout note.\n\n">Callout</button>
+          <button type="button" data-snippet="| Col A | Col B |\n| :--- | :--- |\n| 1 | 2 |\n\n">Table</button>
+          <button type="button" data-snippet="[^1]\n\n[^1]: Footnote text.\n">Footnote</button>
+          <button type="button" data-snippet="<div class=&quot;page-break&quot;></div>\n\n">Page Break</button>
+        </div>
+        <span class="pill" id="active-file-badge" style="max-width:140px; overflow:hidden; text-overflow:ellipsis;">welcome.md</span>
+      </div>
+
+      <div class="copy-safety-bar" id="copy-safety-bar">
+        <span>Working copy modified — original file untouched.</span>
+        <div style="display:flex; gap:6px;">
+          <button id="btn-view-diff" class="small" type="button">Diff</button>
+          <button id="btn-revert-copy" class="small" type="button">Revert</button>
+          <button id="btn-save-original" class="small warn-btn" type="button">Save to Original…</button>
+        </div>
+      </div>
+
+      <div class="editor-wrap" id="editor-wrap">
+        <textarea id="editor" spellcheck="false" placeholder="Write Markdown or drop files / folders here..."></textarea>
+        <div class="drop-overlay">Drop Markdown file(s) or folder to load copies</div>
+      </div>
+    </section>
+
+    <!-- 3. Tabbed Inspector Rail (Zero Scrollbar on Desktop; Bottom Sheet on Mobile) -->
+    <aside class="pane options-pane" id="options-pane">
+      <div class="options-tabs">
+        <button type="button" class="active" data-opt-tab="theme">Theme</button>
+        <button type="button" data-opt-tab="page">Page</button>
+        <button type="button" data-opt-tab="print">Print</button>
+        <button type="button" data-opt-tab="code">Code</button>
+      </div>
+      <div class="options-body">
+        <!-- Tab 1: Theme & Presets -->
+        <div class="opt-panel active" data-opt-panel="theme">
+          <div class="field">
+            <label class="lbl">1-Click Presets</label>
+            <div class="presets-grid">
+              <button type="button" class="preset-btn" data-preset="a5-binder"><strong>A5 Binder</strong><span>A5 · Duplex · Punch</span></button>
+              <button type="button" class="preset-btn" data-preset="a4-study"><strong>A4 Study</strong><span>A4 · TOC · Punch</span></button>
+              <button type="button" class="preset-btn" data-preset="handout"><strong>Clean Handout</strong><span>No tint · No notes</span></button>
+              <button type="button" class="preset-btn" data-preset="cheatsheet"><strong>Cheat Sheet</strong><span>Landscape · 2 Cols</span></button>
+            </div>
+          </div>
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span class="lbl" style="font-size:11px; color:var(--muted); font-weight:600;">Palette: <strong id="selected-theme-label" style="color:var(--text);">Random</strong></span>
+            <button id="btn-random-theme" class="small" type="button">Random</button>
+          </div>
+          <div class="theme-grid" id="theme-grid"></div>
+          <label class="toggle-row"><span>White Background (default)</span><input type="checkbox" class="switch" data-opt="no_tint" checked></label>
+          <label class="toggle-row"><span>White Code Blocks (default)</span><input type="checkbox" class="switch" data-opt="light_code" checked></label>
+          <div class="field">
+            <label class="lbl" for="opt-theme-css">Custom :root CSS</label>
+            <textarea id="opt-theme-css" rows="2" placeholder=":root { --accent: #0ea5e9; }" style="font-family:var(--mono);"></textarea>
+          </div>
+        </div>
+
+        <!-- Tab 2: Page & Typography -->
+        <div class="opt-panel" data-opt-panel="page">
+          <div class="field">
+            <label class="lbl">Paper Size</label>
+            <div class="paper-cards" id="paper-cards">
+              <button type="button" class="paper-card active" data-paper="A4">A4</button>
+              <button type="button" class="paper-card" data-paper="A5">A5</button>
+              <button type="button" class="paper-card" data-paper="Letter">Letter</button>
+              <button type="button" class="paper-card" data-paper="Legal">Legal</button>
+              <button type="button" class="paper-card" data-paper="A3">A3</button>
+              <button type="button" class="paper-card" data-paper="Tabloid">Tabloid</button>
+              <button type="button" class="paper-card" data-paper="__custom__" style="grid-column: span 2;">Custom…</button>
+            </div>
+          </div>
+          <div class="field" id="custom-paper-wrap" style="display:none;">
+            <label class="lbl" for="opt-paper">Custom CSS Paper Size</label>
+            <input id="opt-paper" type="text" data-opt="paper" placeholder="e.g. 140mm 210mm">
+          </div>
+          <div class="field">
+            <label class="lbl" for="opt-layout">Density</label>
+            <select id="opt-layout" data-opt="layout">
+              <option value="compact">compact</option>
+              <option value="comfortable">comfortable</option>
+            </select>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label class="lbl" for="opt-columns">Columns (1–4)</label>
+              <input id="opt-columns" type="number" min="1" max="4" data-opt="columns" value="1">
+            </div>
+            <div class="field">
+              <label class="lbl" for="opt-margins">Margins (mm)</label>
+              <input id="opt-margins" type="text" data-opt="margins" placeholder="Auto (e.g. 10 or 12,6)">
+            </div>
+          </div>
+          <div class="field">
+            <label class="lbl" for="opt-title">Document Title Override</label>
+            <input id="opt-title" type="text" data-opt="title" placeholder="Auto from H1 heading">
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label class="lbl" for="opt-font">Sans Font</label>
+              <input id="opt-font" type="text" data-opt="font" placeholder="Ubuntu">
+            </div>
+            <div class="field">
+              <label class="lbl" for="opt-mono-font">Mono Font</label>
+              <input id="opt-mono-font" type="text" data-opt="mono_font" placeholder="Ubuntu Mono">
+            </div>
+          </div>
+          <label class="toggle-row"><span>Landscape Orientation</span><input type="checkbox" class="switch" data-opt="landscape"></label>
+          <label class="toggle-row"><span>Start H1 on New Page</span><input type="checkbox" class="switch" id="opt-h1-break" checked></label>
+          <label class="toggle-row"><span>Page Numbers</span><input type="checkbox" class="switch" id="opt-page-nums" checked></label>
+          <label class="toggle-row"><span>Title in Running Header</span><input type="checkbox" class="switch" data-opt="header"></label>
+        </div>
+
+        <!-- Tab 3: Print & Binder -->
+        <div class="opt-panel" data-opt-panel="print">
+          <label class="toggle-row"><span>Duplex Margins &amp; Mirrored Header</span><input type="checkbox" class="switch" data-opt="duplex"></label>
+          <label class="toggle-row"><span>Half-Page Punch Mark</span><input type="checkbox" class="switch" data-opt="punch_mark"></label>
+          <label class="toggle-row"><span>Left Vertical Chapter Label</span><input type="checkbox" class="switch" data-opt="chapter_label"></label>
+          <label class="toggle-row"><span>Right Vertical Section Label</span><input type="checkbox" class="switch" data-opt="section_label"></label>
+          <label class="toggle-row"><span>Fill Remaining Space with Notes</span><input type="checkbox" class="switch" id="opt-notes-enabled" checked></label>
+          <div class="field">
+            <label class="lbl">Notes Pattern</label>
+            <div class="notes-cards" id="notes-cards">
+              <button type="button" class="notes-card active" data-notes-style="ruled"><span class="notes-mini ruled"></span><span>Ruled</span></button>
+              <button type="button" class="notes-card" data-notes-style="dots"><span class="notes-mini dots"></span><span>Dots</span></button>
+              <button type="button" class="notes-card" data-notes-style="grid"><span class="notes-mini grid"></span><span>Grid</span></button>
+              <button type="button" class="notes-card" data-notes-style="blank"><span class="notes-mini"></span><span>Blank</span></button>
+            </div>
+          </div>
+          <label class="toggle-row"><span>Print Timestamp &amp; Theme Note</span><input type="checkbox" class="switch" id="opt-stamp-enabled" checked></label>
+          <label class="toggle-row" title="Skips multi-pass note sizing while typing; Download/Print always render full PDF">
+            <span>Fast Draft Preview</span><input type="checkbox" class="switch" id="opt-fast-draft">
+          </label>
+        </div>
+
+        <!-- Tab 4: Markdown & Code -->
+        <div class="opt-panel" data-opt-panel="code">
+          <label class="toggle-row"><span>Generate Table of Contents</span><input type="checkbox" class="switch" data-opt="toc"></label>
+          <div class="field">
+            <label class="lbl" for="opt-toc-depth">TOC Heading Depth (1–6)</label>
+            <input id="opt-toc-depth" type="number" min="1" max="6" data-opt="toc_depth" value="3">
+          </div>
+          <label class="toggle-row"><span>Code Line Numbers</span><input type="checkbox" class="switch" data-opt="line_numbers"></label>
+          <label class="toggle-row"><span>Guess Unlabeled Code Language</span><input type="checkbox" class="switch" data-opt="guess_lang"></label>
+          <button id="btn-reset-frontmatter" class="small" type="button">Let Frontmatter Control Unmodified Options</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 4. Right: Double-Buffered Live Preview Stage -->
+    <section class="pane preview-pane">
+      <div class="manual-bar" id="manual-bar">
+        <span class="manual-hint" id="manual-hint">Quick Render is Off — configure options, then generate.</span>
+        <button id="btn-generate-big" class="primary btn-generate-big" type="button">Generate PDF</button>
+      </div>
+      <div class="error-banner" id="error-banner"></div>
+      <div class="preview-stage">
+        <iframe id="preview-frame-a" class="preview-frame is-active" title="Live Document Preview"></iframe>
+        <iframe id="preview-frame-b" class="preview-frame" title="Live Document Preview Buffer"></iframe>
+        <div class="preview-loader" id="preview-loader" aria-live="polite">
+          <div class="spinner"></div>
+          <div class="loader-text" id="loader-text">Rendering PDF...</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="sheet-backdrop" id="sheet-backdrop"></div>
+  <nav class="mobile-nav" id="mobile-nav" aria-label="Mobile navigation">
+    <button type="button" data-mobile-nav="files">Files</button>
+    <button type="button" class="active" data-mobile-nav="write">Write</button>
+    <button type="button" data-mobile-nav="preview">Preview</button>
+    <button type="button" id="mobile-options-btn">Options</button>
+  </nav>
+
+  <!-- Modal: Load Local Directory Path -->
+  <div class="modal-backdrop" id="modal-path">
+    <div class="modal" style="width:min(460px, 100%);">
+      <div class="modal-head">
+        <h3>Load Directory Copies</h3>
+        <button type="button" class="ghost small" data-close-modal="modal-path">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label class="lbl" for="input-dir-path">Local Folder Path (blank = current directory)</label>
+          <input id="input-dir-path" type="text" placeholder="/path/to/markdowns">
+        </div>
+        <label class="toggle-row">
+          <span>Include subdirectories recursively</span>
+          <input id="input-dir-recursive" class="switch" type="checkbox">
+        </label>
+        <div id="path-modal-error" style="display:none; font-size:11px; color:var(--err);"></div>
+        <p style="margin:0; font-size:11px; color:var(--muted);">Files are copied into the app in memory. Originals are never modified unless you confirm a save.</p>
+      </div>
+      <div class="modal-foot">
+        <button type="button" data-close-modal="modal-path">Cancel</button>
+        <button type="button" class="primary" id="btn-confirm-open-path">Load Copies</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Diff & Confirmed Save to Original -->
+  <div class="modal-backdrop" id="modal-save">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="save-modal-title">Review Changes</h3>
+        <button type="button" class="ghost small" data-close-modal="modal-save">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="save-target-note" style="font-size:12px; color:var(--muted);"></div>
+        <pre class="diff-box" id="save-diff-box"></pre>
+      </div>
+      <div class="modal-foot">
+        <button type="button" data-close-modal="modal-save">Cancel</button>
+        <button type="button" class="warn-btn" id="btn-confirm-save" style="display:none;">Confirm Overwrite Original</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Optional Git Inspection & Confirmed Commit -->
+  <div class="modal-backdrop" id="modal-git">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="git-modal-title">Git Repository</h3>
+        <button type="button" class="ghost small" data-close-modal="modal-git">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="git-modal-meta" style="font-size:12px; color:var(--muted);"></div>
+        <pre class="diff-box" id="git-diff-box"></pre>
+        <div class="field" id="git-commit-form" style="display:none;">
+          <label class="lbl" for="git-commit-msg">Commit Message (stages &amp; commits active file only)</label>
+          <input id="git-commit-msg" type="text" placeholder="Update notes">
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" data-close-modal="modal-git">Close</button>
+        <button type="button" class="primary" id="btn-confirm-git-commit" style="display:none;">Stage &amp; Commit File</button>
+      </div>
+    </div>
+  </div>
+
+<script src="/app.js"></script>
+</body>
+</html>

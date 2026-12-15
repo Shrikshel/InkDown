@@ -1,0 +1,1243 @@
+(() => {
+  const state = {
+    themes: [],
+    documents: [],
+    sampleDocument: null,
+    directory: "",
+    tempDirActive: false,
+    loopback: false,
+    git: { available: false, is_repo: false, branch: "", statuses: {} },
+    activeIndex: 0,
+    merge: false,
+    format: "pdf",
+    fastDraft: false,
+    quickRender: true,
+    pendingChanges: false,
+    renderSeq: 0,
+    options: {},
+    explicitOptions: new Set(),
+    activeBlobUrl: null,
+    activeFrameSlot: "a",
+    lastPdfBlob: null,
+    abortController: null,
+    debounceTimer: null,
+    filterText: "",
+  };
+
+  const STORAGE_KEY = "inkdown.studio.v1";
+
+  const $ = (id) => document.getElementById(id);
+  const editor = $("editor");
+  const frameA = $("preview-frame-a");
+  const frameB = $("preview-frame-b");
+  const errorBanner = $("error-banner");
+  const statusBadge = $("status-badge");
+  const studio = $("studio");
+
+  function currentFrame() {
+    return state.activeFrameSlot === "a" ? frameA : frameB;
+  }
+
+  function backFrame() {
+    return state.activeFrameSlot === "a" ? frameB : frameA;
+  }
+
+  function swapToBackFrame() {
+    const next = backFrame();
+    const prev = currentFrame();
+    next.classList.add("is-active");
+    prev.classList.remove("is-active");
+    state.activeFrameSlot = state.activeFrameSlot === "a" ? "b" : "a";
+  }
+
+  function persistUiState() {
+    try {
+      const payload = {
+        options: state.options,
+        explicitOptions: Array.from(state.explicitOptions),
+        quickRender: state.quickRender,
+        fastDraft: state.fastDraft,
+        format: state.format,
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {}
+  }
+
+  function restoreUiState(cliExplicitSet) {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (saved && typeof saved.options === "object" && saved.options !== null) {
+        for (const [key, val] of Object.entries(saved.options)) {
+          if (!cliExplicitSet.has(key)) {
+            state.options[key] = val;
+          }
+        }
+      }
+      if (Array.isArray(saved?.explicitOptions)) {
+        for (const key of saved.explicitOptions) {
+          state.explicitOptions.add(key);
+        }
+      }
+      if (typeof saved?.quickRender === "boolean") state.quickRender = saved.quickRender;
+      if (typeof saved?.fastDraft === "boolean") state.fastDraft = saved.fastDraft;
+      if (saved?.format === "pdf" || saved?.format === "html") state.format = saved.format;
+    } catch {}
+  }
+
+  function setStatus(text, kind = "") {
+    statusBadge.textContent = text;
+    statusBadge.className = "pill" + (kind ? " " + kind : "");
+  }
+
+  function setLoading(active, text = "Rendering PDF...") {
+    $("loader-text").textContent = text;
+    $("preview-loader").classList.toggle("show", active);
+    $("btn-generate-big").disabled = active;
+  }
+
+  function showError(msg) {
+    errorBanner.textContent = msg || "";
+    errorBanner.classList.toggle("show", Boolean(msg));
+  }
+
+  function activeDoc() {
+    return state.documents[state.activeIndex] || null;
+  }
+
+  function isDocDirty(doc) {
+    return Boolean(doc && doc.source_path && doc.content !== doc.original_content);
+  }
+
+  function syncStudioAccent() {
+    const t = state.themes.find((item) => item.id === state.options.theme);
+    const accent = t ? t.accent : "#38bdf8";
+    document.documentElement.style.setProperty("--ui-accent", accent);
+    document.documentElement.style.setProperty("--ui-accent-soft", `${accent}26`);
+  }
+
+  function updateManualBar() {
+    const bar = $("manual-bar");
+    bar.classList.toggle("show", !state.quickRender);
+    bar.classList.toggle("dirty", !state.quickRender && state.pendingChanges);
+    $("btn-generate-big").textContent = state.format === "html" ? "Generate HTML" : "Generate PDF";
+    $("manual-hint").textContent = state.pendingChanges
+      ? "Pending changes — click Generate to render with your selected config."
+      : "Quick Render is Off — preview matches your last generated config.";
+  }
+
+  function updateCopySafetyBar() {
+    const doc = activeDoc();
+    $("active-file-badge").textContent = doc ? (doc.rel_path || doc.name) : "none";
+    const dirty = isDocDirty(doc);
+    $("copy-safety-bar").classList.toggle("show", dirty);
+    $("btn-save-original").style.display = state.loopback && dirty ? "inline-flex" : "none";
+  }
+
+  function updateGitPill() {
+    const pill = $("git-pill");
+    if (state.loopback && state.git?.is_repo) {
+      pill.style.display = "inline-flex";
+      pill.textContent = `git: ${state.git.branch || "HEAD"}`;
+    } else {
+      pill.style.display = "none";
+    }
+  }
+
+  function updateDirChip() {
+    const chip = $("dir-chip");
+    if (state.directory) {
+      chip.style.display = "flex";
+      $("dir-path-label").textContent = state.directory;
+    } else {
+      chip.style.display = "none";
+    }
+  }
+
+  function renderFileList() {
+    const list = $("files-list");
+    list.innerHTML = "";
+    const q = state.filterText.trim().toLowerCase();
+    const statuses = state.git?.statuses || {};
+
+    state.documents.forEach((doc, idx) => {
+      const displayName = doc.rel_path || doc.name;
+      if (q && !displayName.toLowerCase().includes(q)) return;
+
+      const row = document.createElement("div");
+      row.className = "file-item" + (idx === state.activeIndex ? " active" : "");
+
+      if (state.merge) {
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = doc.included !== false;
+        chk.style.accentColor = "var(--ui-accent)";
+        chk.addEventListener("click", (e) => e.stopPropagation());
+        chk.addEventListener("change", () => {
+          doc.included = chk.checked;
+          scheduleRender(true);
+        });
+        row.appendChild(chk);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "file-meta";
+      const nameEl = document.createElement("div");
+      nameEl.className = "file-name";
+      nameEl.textContent = doc.name;
+      meta.appendChild(nameEl);
+      if (doc.rel_path && doc.rel_path !== doc.name) {
+        const sub = document.createElement("div");
+        sub.className = "file-sub";
+        sub.textContent = doc.rel_path;
+        meta.appendChild(sub);
+      }
+      row.appendChild(meta);
+
+      if (isDocDirty(doc)) {
+        const dot = document.createElement("span");
+        dot.className = "dot-dirty";
+        dot.title = "Working copy modified";
+        row.appendChild(dot);
+      }
+      if (doc.source_path && statuses[doc.source_path]) {
+        const g = document.createElement("span");
+        g.className = "git-tag";
+        g.textContent = statuses[doc.source_path];
+        row.appendChild(g);
+      }
+      if (state.documents.length > 1) {
+        const close = document.createElement("button");
+        close.type = "button";
+        close.className = "small ghost";
+        close.textContent = "×";
+        close.style.padding = "1px 5px";
+        close.addEventListener("click", (e) => {
+          e.stopPropagation();
+          state.documents.splice(idx, 1);
+          if (state.activeIndex >= state.documents.length) state.activeIndex = state.documents.length - 1;
+          editor.value = activeDoc()?.content || "";
+          renderFileList();
+          updateCopySafetyBar();
+          scheduleRender(true);
+        });
+        row.appendChild(close);
+      }
+
+      row.addEventListener("click", () => {
+        if (activeDoc()) activeDoc().content = editor.value;
+        state.activeIndex = idx;
+        editor.value = doc.content;
+        renderFileList();
+        updateCopySafetyBar();
+        if (!state.merge) scheduleRender(true);
+        if (window.innerWidth <= 1024) setMobileTab("write");
+      });
+      list.appendChild(row);
+    });
+  }
+
+  function renderThemes() {
+    const grid = $("theme-grid");
+    grid.innerHTML = "";
+    state.themes.forEach((t) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "swatch" + (state.options.theme === t.id ? " active" : "");
+      btn.innerHTML = `
+        <span class="mini-page" style="background:${t.paper}">
+          <span class="mini-bar" style="background:${t.accent}"></span>
+          <span class="mini-code" style="background:${t.code_bg}"></span>
+        </span>
+        <span class="tname">${t.name}</span>
+      `;
+      btn.addEventListener("click", () => {
+        state.options.theme = t.id;
+        state.explicitOptions.add("theme");
+        syncThemeSelection();
+        scheduleRender(true);
+      });
+      grid.appendChild(btn);
+    });
+    syncThemeSelection();
+  }
+
+  function syncThemeSelection() {
+    const active = state.options.theme || "";
+    $("selected-theme-label").textContent = active ? (state.themes.find((t) => t.id === active)?.name || active) : "Random";
+    document.querySelectorAll("#theme-grid .swatch").forEach((el, idx) => {
+      el.classList.toggle("active", state.themes[idx]?.id === active);
+    });
+    syncStudioAccent();
+  }
+
+  function syncControlsFromOptions() {
+    document.querySelectorAll("[data-opt]").forEach((el) => {
+      const key = el.dataset.opt;
+      if (el.type === "checkbox") el.checked = Boolean(state.options[key]);
+      else el.value = state.options[key] ?? "";
+    });
+    $("opt-h1-break").checked = !state.options.no_h1_page_break;
+    $("opt-page-nums").checked = !state.options.no_page_numbers;
+    $("opt-notes-enabled").checked = !state.options.no_notes;
+    $("opt-stamp-enabled").checked = !state.options.no_stamp;
+    $("opt-theme-css").value = state.options.theme_css || "";
+    $("opt-merge").checked = state.merge;
+    $("opt-fast-draft").checked = state.fastDraft;
+
+    document.querySelectorAll('input[name="quick-render"]').forEach((r) => {
+      r.checked = (r.value === "on") === state.quickRender;
+    });
+    $("mode-pdf").classList.toggle("active", state.format === "pdf");
+    $("mode-html").classList.toggle("active", state.format === "html");
+    updateManualBar();
+
+    const presets = ["A4", "A5", "Letter", "Legal", "A3", "Tabloid"];
+    const paperVal = state.options.paper || "A4";
+    const isPreset = presets.includes(paperVal);
+    document.querySelectorAll("#paper-cards .paper-card").forEach((btn) => {
+      btn.classList.toggle("active", isPreset ? btn.dataset.paper === paperVal : btn.dataset.paper === "__custom__");
+    });
+    $("custom-paper-wrap").style.display = isPreset ? "none" : "flex";
+
+    const ns = state.options.notes_style || "ruled";
+    document.querySelectorAll("#notes-cards .notes-card").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.notesStyle === ns);
+    });
+
+    syncThemeSelection();
+  }
+
+  function applyPreset(name) {
+    const presets = {
+      "a5-binder": { paper: "A5", layout: "compact", duplex: true, punch_mark: true, light_code: true, no_tint: true, landscape: false, columns: 1 },
+      "a4-study": { paper: "A4", layout: "compact", toc: true, punch_mark: true, duplex: false, landscape: false, columns: 1 },
+      "handout": { no_tint: true, no_notes: true, no_stamp: true, light_code: true, duplex: false, landscape: false, columns: 1 },
+      "cheatsheet": { paper: "A4", landscape: true, columns: 2, no_h1_page_break: true, no_notes: true },
+    };
+    const patch = presets[name];
+    if (!patch) return;
+    Object.entries(patch).forEach(([k, v]) => {
+      state.options[k] = v;
+      state.explicitOptions.add(k);
+    });
+    syncControlsFromOptions();
+    scheduleRender(true);
+  }
+
+  function bindControls() {
+    document.querySelectorAll("[data-opt-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.optTab;
+        document.querySelectorAll("[data-opt-tab]").forEach((b) => b.classList.toggle("active", b.dataset.optTab === target));
+        document.querySelectorAll("[data-opt-panel]").forEach((p) => p.classList.toggle("active", p.dataset.optPanel === target));
+      });
+    });
+
+    document.querySelectorAll("[data-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
+    });
+
+    document.querySelectorAll("[data-opt]").forEach((el) => {
+      const key = el.dataset.opt;
+      const evt = el.type === "checkbox" || el.tagName === "SELECT" ? "change" : "input";
+      el.addEventListener(evt, () => {
+        if (el.type === "checkbox") state.options[key] = el.checked;
+        else if (el.type === "number") state.options[key] = Number(el.value || el.min || 1);
+        else state.options[key] = el.value;
+        state.explicitOptions.add(key);
+        scheduleRender(evt === "change");
+      });
+    });
+
+    const invertToggle = (id, key) => {
+      $(id).addEventListener("change", () => {
+        state.options[key] = !$(id).checked;
+        state.explicitOptions.add(key);
+        scheduleRender(true);
+      });
+    };
+    invertToggle("opt-h1-break", "no_h1_page_break");
+    invertToggle("opt-page-nums", "no_page_numbers");
+    invertToggle("opt-notes-enabled", "no_notes");
+    invertToggle("opt-stamp-enabled", "no_stamp");
+
+    document.querySelectorAll("#paper-cards .paper-card").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const p = btn.dataset.paper;
+        document.querySelectorAll("#paper-cards .paper-card").forEach((b) => b.classList.toggle("active", b === btn));
+        if (p === "__custom__") {
+          $("custom-paper-wrap").style.display = "flex";
+          $("opt-paper").focus();
+        } else {
+          $("custom-paper-wrap").style.display = "none";
+          state.options.paper = p;
+          $("opt-paper").value = p;
+          state.explicitOptions.add("paper");
+          scheduleRender(true);
+        }
+      });
+    });
+
+    document.querySelectorAll("#notes-cards .notes-card").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const style = btn.dataset.notesStyle;
+        state.options.notes_style = style;
+        state.explicitOptions.add("notes_style");
+        document.querySelectorAll("#notes-cards .notes-card").forEach((b) => b.classList.toggle("active", b === btn));
+        scheduleRender(true);
+      });
+    });
+
+    $("opt-theme-css").addEventListener("input", () => {
+      state.options.theme_css = $("opt-theme-css").value;
+      persistUiState();
+      scheduleRender(false);
+    });
+
+    $("opt-merge").addEventListener("change", () => {
+      state.merge = $("opt-merge").checked;
+      renderFileList();
+      scheduleRender(true);
+    });
+
+    $("opt-fast-draft").addEventListener("change", () => {
+      state.fastDraft = $("opt-fast-draft").checked;
+      persistUiState();
+      scheduleRender(true);
+    });
+
+    $("btn-random-theme").addEventListener("click", () => {
+      state.options.theme = "";
+      state.explicitOptions.delete("theme");
+      syncThemeSelection();
+      persistUiState();
+      scheduleRender(true);
+    });
+
+    $("btn-reset-frontmatter").addEventListener("click", () => {
+      state.explicitOptions.clear();
+      persistUiState();
+      scheduleRender(true);
+    });
+  }
+
+  function scheduleRender(immediate = false) {
+    persistUiState();
+    clearTimeout(state.debounceTimer);
+    if (!state.quickRender) {
+      state.pendingChanges = true;
+      setStatus("Pending", "busy");
+      updateManualBar();
+      return;
+    }
+    state.debounceTimer = setTimeout(() => renderPreview(), immediate ? 30 : 320);
+  }
+
+  async function requestRender({ format = state.format, fastDraft = state.fastDraft } = {}) {
+    if (activeDoc()) activeDoc().content = editor.value;
+    const body = {
+      documents: state.documents,
+      active_index: state.activeIndex,
+      merge: state.merge,
+      format,
+      fast_draft: fastDraft,
+      options: state.options,
+      explicit_options: Array.from(state.explicitOptions),
+    };
+    const resp = await fetch("/api/render", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: state.abortController?.signal,
+    });
+    if (!resp.ok) {
+      let errMsg = `HTTP ${resp.status}`;
+      try {
+        const json = await resp.json();
+        if (json.error) errMsg = json.error;
+      } catch {}
+      throw new Error(errMsg);
+    }
+    const blob = await resp.blob();
+    return { blob, headers: resp.headers };
+  }
+
+  async function renderPreview() {
+    if (!state.documents.length) return;
+    if (state.abortController) state.abortController.abort();
+    state.abortController = new AbortController();
+    const reqId = ++state.renderSeq;
+    setStatus("Rendering...", "busy");
+    setLoading(true, state.format === "html" ? "Rendering HTML..." : "Rendering PDF...");
+    showError("");
+
+    try {
+      const { blob, headers } = await requestRender({ format: state.format, fastDraft: state.fastDraft });
+      if (reqId !== state.renderSeq) return;
+
+      const targetFrame = backFrame();
+      const prevUrl = state.activeBlobUrl;
+      const nextUrl = URL.createObjectURL(blob);
+
+      const frameLoaded = new Promise((resolve) => {
+        targetFrame.addEventListener("load", resolve, { once: true });
+        setTimeout(resolve, 450);
+      });
+
+      if (state.format === "pdf") {
+        state.lastPdfBlob = blob;
+        targetFrame.removeAttribute("srcdoc");
+        targetFrame.src = nextUrl + "#navpanes=0";
+      } else {
+        const htmlText = await blob.text();
+        targetFrame.removeAttribute("src");
+        targetFrame.srcdoc = htmlText;
+      }
+      await frameLoaded;
+      if (reqId !== state.renderSeq) {
+        URL.revokeObjectURL(nextUrl);
+        return;
+      }
+
+      // Preserve HTML scroll offset across refreshes when in HTML view
+      if (state.format === "html") {
+        try {
+          const prevDoc = currentFrame().contentDocument;
+          const nextWin = targetFrame.contentWindow;
+          if (prevDoc && nextWin) nextWin.scrollTo(0, prevDoc.documentElement.scrollTop || 0);
+        } catch {}
+      }
+
+      swapToBackFrame();
+      state.activeBlobUrl = nextUrl;
+      if (prevUrl) setTimeout(() => URL.revokeObjectURL(prevUrl), 500);
+
+      const pages = headers.get("X-Pages");
+      const words = headers.get("X-Words") || "-";
+      const readMin = headers.get("X-Reading-Minutes") || "-";
+      const theme = headers.get("X-Theme") || "-";
+      const ms = headers.get("X-Render-Ms") || "-";
+      state.pendingChanges = false;
+
+      $("stat-pages").textContent = "Pages: " + (pages || "HTML");
+      $("stat-words").textContent = "Words: " + words;
+      $("stat-read").textContent = "Read: ~" + readMin + " min";
+      $("stat-theme").textContent = "Theme: " + theme;
+      setStatus(`Ready · ${ms} ms`, "ok");
+      setLoading(false);
+      updateManualBar();
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      if (reqId === state.renderSeq) setLoading(false);
+      setStatus("Error", "err");
+      showError(err.message);
+    }
+  }
+
+  function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function baseFileStem() {
+    if (state.merge && state.documents.filter((d) => d.included !== false).length > 1) return "merged";
+    const name = activeDoc()?.name || "document.md";
+    return name.replace(/\.[^.]+$/, "") || "document";
+  }
+
+  function quoteShellArg(val) {
+    return '"' + String(val).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  }
+
+  function buildCliCommand() {
+    const o = state.options;
+    const included = state.documents.filter((d) => d.included !== false);
+    const files = state.merge && included.length > 1
+      ? included.map((d) => quoteShellArg(d.rel_path || d.name)).join(" ")
+      : quoteShellArg(activeDoc()?.rel_path || activeDoc()?.name || "document.md");
+    const flags = [];
+    if (state.merge && included.length > 1) flags.push("--merge");
+    if (o.theme) flags.push(`--theme ${o.theme}`);
+    flags.push(`--layout ${o.layout || "compact"}`);
+    flags.push(`--paper ${quoteShellArg(o.paper || "A4")}`);
+    if (o.margins && String(o.margins).trim()) flags.push(`--margins ${quoteShellArg(String(o.margins).trim())}`);
+    if (o.landscape) flags.push("--landscape");
+    if (Number(o.columns) > 1) flags.push(`--columns ${o.columns}`);
+    if (o.duplex) flags.push("--duplex");
+    if (o.punch_mark) flags.push("--punch-mark");
+    if (o.toc) {
+      flags.push("--toc");
+      flags.push(`--toc-depth ${Number(o.toc_depth) || 3}`);
+    }
+    if (o.title) flags.push(`--title ${quoteShellArg(o.title)}`);
+    if (o.font) flags.push(`--font ${quoteShellArg(o.font)}`);
+    if (o.mono_font) flags.push(`--mono-font ${quoteShellArg(o.mono_font)}`);
+    if (o.no_h1_page_break) flags.push("--no-h1-page-break");
+    if (o.no_page_numbers) flags.push("--no-page-numbers");
+    if (o.header) flags.push("--header");
+    flags.push(o.no_tint === false ? "--tint" : "--no-tint");
+    flags.push(o.light_code === false ? "--dark-code" : "--light-code");
+    if (o.line_numbers) flags.push("--line-numbers");
+    if (o.chapter_label) flags.push("--chapter-label");
+    if (o.section_label) flags.push("--section-label");
+    if (o.no_notes) {
+      flags.push("--no-notes");
+    } else {
+      flags.push(`--notes-style ${o.notes_style || "ruled"}`);
+    }
+    if (o.no_stamp) flags.push("--no-stamp");
+    if (o.guess_lang) flags.push("--guess-lang");
+    return `inkdown ${files} ${flags.join(" ")}`;
+  }
+
+  function buildTomlConfig() {
+    const o = state.options;
+    const lines = [];
+    if (o.theme) lines.push(`theme = "${o.theme}"`);
+    lines.push(`layout = "${o.layout || "compact"}"`);
+    lines.push(`paper = "${o.paper || "A4"}"`);
+    if (o.margins && String(o.margins).trim()) lines.push(`margins = "${String(o.margins).trim()}"`);
+    if (o.landscape) lines.push("landscape = true");
+    if (Number(o.columns) > 1) lines.push(`columns = ${o.columns}`);
+    if (o.duplex) lines.push("duplex = true");
+    if (o.punch_mark) lines.push("punch_mark = true");
+    if (o.toc) lines.push("toc = true");
+    if (Number(o.toc_depth) !== 3) lines.push(`toc_depth = ${o.toc_depth}`);
+    if (o.header) lines.push("header = true");
+    if (o.no_tint === false) lines.push("no_tint = false");
+    if (o.light_code === false) lines.push("light_code = false");
+    if (o.line_numbers) lines.push("line_numbers = true");
+    if (o.chapter_label) lines.push("chapter_label = true");
+    if (o.section_label) lines.push("section_label = true");
+    if (o.no_notes) lines.push("no_notes = true");
+    if (o.notes_style && o.notes_style !== "ruled") lines.push(`notes_style = "${o.notes_style}"`);
+    if (o.no_stamp) lines.push("no_stamp = true");
+    if (o.guess_lang) lines.push("guess_lang = true");
+    return lines.join("\n") + "\n";
+  }
+
+  async function copyText(btn, text) {
+    const prev = btn.textContent;
+    try { await navigator.clipboard.writeText(text); btn.textContent = "Copied!"; }
+    catch { window.prompt("Copy:", text); }
+    setTimeout(() => { btn.textContent = prev; }, 1200);
+  }
+
+  function renderColoredDiff(el, diffText) {
+    el.innerHTML = "";
+    if (!diffText) {
+      el.textContent = "(No differences)";
+      return;
+    }
+    diffText.split("\n").forEach((line) => {
+      const span = document.createElement("div");
+      if (line.startsWith("+") && !line.startsWith("+++")) span.className = "diff-add";
+      else if (line.startsWith("-") && !line.startsWith("---")) span.className = "diff-del";
+      else if (line.startsWith("@@")) span.className = "diff-hunk";
+      span.textContent = line;
+      el.appendChild(span);
+    });
+  }
+
+  function openModal(id) { $(id).classList.add("open"); }
+  function closeModal(id) { $(id).classList.remove("open"); }
+
+  function setMobileTab(tab) {
+    studio.dataset.mobileTab = tab;
+    document.querySelectorAll("[data-mobile-nav]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mobileNav === tab);
+    });
+  }
+
+  function setMobileOptionsOpen(open) {
+    $("options-pane").classList.toggle("sheet-open", open);
+    $("sheet-backdrop").classList.toggle("open", open);
+  }
+
+  async function readEntriesRecursively(entry, prefix = "") {
+    if (entry.isFile) {
+      return new Promise((resolve) => {
+        entry.file(async (file) => {
+          if (/\.(md|markdown)$/i.test(file.name) && !file.name.startsWith(".")) {
+            resolve([{
+              name: file.name,
+              rel_path: prefix ? `${prefix}/${file.name}` : file.name,
+              content: await file.text(),
+              original_content: null,
+              base_url: state.directory || ".",
+              source_path: null,
+              included: true,
+            }]);
+          } else {
+            resolve([]);
+          }
+        });
+      });
+    }
+    if (entry.isDirectory) {
+      if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "__pycache__") return [];
+      const reader = entry.createReader();
+      const readAll = () => new Promise((res) => {
+        const acc = [];
+        const pump = () => reader.readEntries((batch) => {
+          if (!batch.length) res(acc);
+          else { acc.push(...batch); pump(); }
+        });
+        pump();
+      });
+      const children = await readAll();
+      const nested = await Promise.all(children.map((c) => readEntriesRecursively(c, prefix ? `${prefix}/${entry.name}` : entry.name)));
+      return nested.flat();
+    }
+    return [];
+  }
+
+  function wireActions() {
+    document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+      btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+    });
+    document.querySelectorAll(".modal-backdrop").forEach((bg) => {
+      bg.addEventListener("click", (e) => { if (e.target === bg) bg.classList.remove("open"); });
+    });
+
+    document.querySelectorAll('input[name="quick-render"]').forEach((radio) => {
+      radio.addEventListener("change", () => {
+        state.quickRender = radio.value === "on";
+        persistUiState();
+        updateManualBar();
+        if (state.quickRender && state.pendingChanges) renderPreview();
+      });
+    });
+
+    $("btn-generate-big").addEventListener("click", () => renderPreview());
+
+    $("mode-pdf").addEventListener("click", () => {
+      state.format = "pdf";
+      $("mode-pdf").classList.add("active");
+      $("mode-html").classList.remove("active");
+      updateManualBar();
+      scheduleRender(true);
+    });
+    $("mode-html").addEventListener("click", () => {
+      state.format = "html";
+      $("mode-html").classList.add("active");
+      $("mode-pdf").classList.remove("active");
+      updateManualBar();
+      scheduleRender(true);
+    });
+
+    const setView = (mode) => {
+      studio.classList.remove("view-write", "view-preview");
+      if (mode === "write") studio.classList.add("view-write");
+      if (mode === "preview") studio.classList.add("view-preview");
+      $("view-split").classList.toggle("active", mode === "split");
+      $("view-write").classList.toggle("active", mode === "write");
+      $("view-preview").classList.toggle("active", mode === "preview");
+    };
+    $("view-split").addEventListener("click", () => setView("split"));
+    $("view-write").addEventListener("click", () => setView("write"));
+    $("view-preview").addEventListener("click", () => setView("preview"));
+    $("toggle-files").addEventListener("click", () => studio.classList.toggle("no-files"));
+    $("toggle-options").addEventListener("click", () => studio.classList.toggle("no-options"));
+
+    document.querySelectorAll("[data-mobile-nav]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setMobileOptionsOpen(false);
+        setMobileTab(btn.dataset.mobileNav);
+      });
+    });
+    $("mobile-options-btn").addEventListener("click", () => {
+      const opening = !$("options-pane").classList.contains("sheet-open");
+      setMobileOptionsOpen(opening);
+    });
+    $("sheet-backdrop").addEventListener("click", () => setMobileOptionsOpen(false));
+
+    $("btn-export-menu").addEventListener("click", (e) => {
+      e.stopPropagation();
+      $("export-menu").classList.toggle("open");
+    });
+    document.addEventListener("click", () => $("export-menu").classList.remove("open"));
+    $("btn-copy-cli").addEventListener("click", () => copyText($("btn-copy-cli"), buildCliCommand()));
+    $("btn-copy-toml").addEventListener("click", () => copyText($("btn-copy-toml"), buildTomlConfig()));
+
+    $("btn-download-md").addEventListener("click", () => {
+      if (activeDoc()) activeDoc().content = editor.value;
+      downloadBlob(new Blob([editor.value], { type: "text/markdown;charset=utf-8" }), activeDoc()?.name || "document.md");
+    });
+
+    $("btn-download-html").addEventListener("click", async () => {
+      try {
+        setLoading(true, "Exporting HTML...");
+        const { blob } = await requestRender({ format: "html", fastDraft: false });
+        setLoading(false);
+        downloadBlob(blob, baseFileStem() + ".html");
+      } catch (err) {
+        setLoading(false);
+        showError(err.message);
+      }
+    });
+
+    $("btn-download-pdf").addEventListener("click", async () => {
+      try {
+        let blob = state.lastPdfBlob;
+        if (state.pendingChanges || state.fastDraft || state.format !== "pdf" || !blob) {
+          setStatus("Preparing PDF...", "busy");
+          setLoading(true, "Generating full PDF...");
+          const res = await requestRender({ format: "pdf", fastDraft: false });
+          blob = res.blob;
+          setLoading(false);
+          setStatus("Downloaded PDF", "ok");
+        }
+        downloadBlob(blob, baseFileStem() + ".pdf");
+      } catch (err) {
+        setLoading(false);
+        setStatus("Error", "err");
+        showError(err.message);
+      }
+    });
+
+    // Always prints the generated PDF (never prints HTML preview)
+    $("btn-print").addEventListener("click", async () => {
+      try {
+        if (state.pendingChanges || state.format !== "pdf" || state.fastDraft || !state.lastPdfBlob) {
+          state.format = "pdf";
+          $("mode-pdf").classList.add("active");
+          $("mode-html").classList.remove("active");
+          const prevFast = state.fastDraft;
+          state.fastDraft = false;
+          await renderPreview();
+          state.fastDraft = prevFast;
+        }
+        const active = currentFrame();
+        try {
+          active.contentWindow.focus();
+          active.contentWindow.print();
+        } catch {
+          if (state.activeBlobUrl) window.open(state.activeBlobUrl, "_blank");
+        }
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+
+    document.querySelectorAll("[data-snippet]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const snippet = btn.dataset.snippet.replace(/\\n/g, "\n");
+        const start = editor.selectionStart;
+        const end = editor.selectionEnd;
+        editor.setRangeText(snippet, start, end, "end");
+        editor.focus();
+        if (activeDoc()) activeDoc().content = editor.value;
+        renderFileList();
+        updateCopySafetyBar();
+        scheduleRender(false);
+      });
+    });
+
+    editor.addEventListener("input", () => {
+      if (activeDoc()) activeDoc().content = editor.value;
+      renderFileList();
+      updateCopySafetyBar();
+      scheduleRender(false);
+    });
+
+    editor.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        renderPreview();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (state.loopback && isDocDirty(activeDoc())) openSaveModal(true);
+      } else if (e.key === "Tab") {
+        e.preventDefault();
+        const start = editor.selectionStart;
+        const end = editor.selectionEnd;
+        editor.setRangeText("  ", start, end, "end");
+        if (activeDoc()) activeDoc().content = editor.value;
+        scheduleRender(false);
+      }
+    });
+
+    $("file-filter").addEventListener("input", () => {
+      state.filterText = $("file-filter").value;
+      renderFileList();
+    });
+
+    $("btn-toggle-all-merge").addEventListener("click", () => {
+      const anyUnchecked = state.documents.some((d) => d.included === false);
+      state.documents.forEach((d) => { d.included = anyUnchecked; });
+      renderFileList();
+      if (state.merge) scheduleRender(true);
+    });
+
+    async function syncOpenedToTempDir(docs, batchName = "") {
+      if (!state.tempDirActive || !docs.length) return { docs, directory: state.directory };
+      const resp = await fetch("/api/workspace/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ files: docs, batch_name: batchName }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      return { docs: data.documents, directory: data.directory, git: data.git };
+    }
+
+    $("btn-add-doc").addEventListener("click", async () => {
+      if (activeDoc()) activeDoc().content = editor.value;
+      const n = state.documents.length + 1;
+      let newDoc = {
+        name: `note-${n}.md`,
+        rel_path: `note-${n}.md`,
+        content: `# Note ${n}\n\n`,
+        original_content: null,
+        base_url: state.directory || ".",
+        source_path: null,
+        included: true,
+      };
+      if (state.tempDirActive) {
+        try {
+          const res = await syncOpenedToTempDir([newDoc], "notes");
+          newDoc = res.docs[0];
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+      state.documents.push(newDoc);
+      state.activeIndex = state.documents.length - 1;
+      editor.value = activeDoc().content;
+      renderFileList();
+      updateCopySafetyBar();
+      scheduleRender(true);
+    });
+
+    $("btn-load-sample").addEventListener("click", () => {
+      if (!state.sampleDocument) return;
+      if (activeDoc()) activeDoc().content = editor.value;
+      state.documents.push(structuredClone(state.sampleDocument));
+      state.activeIndex = state.documents.length - 1;
+      editor.value = activeDoc().content;
+      renderFileList();
+      updateCopySafetyBar();
+      scheduleRender(true);
+    });
+
+    $("btn-move-up").addEventListener("click", () => {
+      if (state.activeIndex <= 0) return;
+      const i = state.activeIndex;
+      [state.documents[i - 1], state.documents[i]] = [state.documents[i], state.documents[i - 1]];
+      state.activeIndex = i - 1;
+      renderFileList();
+      if (state.merge) scheduleRender(true);
+    });
+
+    $("btn-move-down").addEventListener("click", () => {
+      if (state.activeIndex >= state.documents.length - 1) return;
+      const i = state.activeIndex;
+      [state.documents[i + 1], state.documents[i]] = [state.documents[i], state.documents[i + 1]];
+      state.activeIndex = i + 1;
+      renderFileList();
+      if (state.merge) scheduleRender(true);
+    });
+
+    async function loadBrowserFiles(fileList, replaceAll = false) {
+      if (!fileList || !fileList.length) return;
+      const mdFiles = Array.from(fileList)
+        .filter((f) => /\.(md|markdown)$/i.test(f.name) && !f.name.startsWith("."))
+        .sort((a, b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name));
+      if (!mdFiles.length) {
+        showError("No .md files found in the selected folder/files.");
+        return;
+      }
+      if (activeDoc()) activeDoc().content = editor.value;
+      let loaded = [];
+      for (const file of mdFiles) {
+        const text = await file.text();
+        loaded.push({
+          name: file.name,
+          rel_path: file.webkitRelativePath || file.name,
+          content: text,
+          original_content: null,
+          base_url: state.directory || ".",
+          source_path: null,
+          included: true,
+        });
+      }
+      if (state.tempDirActive) {
+        try {
+          const firstRel = loaded[0]?.rel_path || "";
+          const folderHint = firstRel.includes("/") ? firstRel.split("/")[0] : "";
+          const imported = await syncOpenedToTempDir(loaded, folderHint);
+          loaded = imported.docs;
+          if (replaceAll && imported.directory) {
+            state.directory = imported.directory;
+            if (imported.git) state.git = imported.git;
+            updateDirChip();
+            updateGitPill();
+          }
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+      if (replaceAll) {
+        state.documents = loaded;
+        state.activeIndex = 0;
+      } else {
+        state.documents.push(...loaded);
+        state.activeIndex = state.documents.length - 1;
+      }
+      editor.value = activeDoc().content;
+      renderFileList();
+      updateCopySafetyBar();
+      scheduleRender(true);
+    }
+
+    $("btn-upload-doc").addEventListener("click", () => $("file-input").click());
+    $("file-input").addEventListener("change", async (e) => { await loadBrowserFiles(e.target.files, false); e.target.value = ""; });
+    $("btn-open-folder").addEventListener("click", () => $("folder-input").click());
+    $("folder-input").addEventListener("change", async (e) => { await loadBrowserFiles(e.target.files, true); e.target.value = ""; });
+
+    $("btn-open-path").addEventListener("click", () => {
+      if (!state.loopback) {
+        showError("Server-side folder path loading is restricted to loopback hosts.");
+        return;
+      }
+      $("input-dir-path").value = state.directory || "";
+      $("path-modal-error").style.display = "none";
+      openModal("modal-path");
+      $("input-dir-path").focus();
+    });
+
+    $("btn-confirm-open-path").addEventListener("click", async () => {
+      $("path-modal-error").style.display = "none";
+      try {
+        const resp = await fetch("/api/open-dir", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            path: $("input-dir-path").value,
+            recursive: $("input-dir-recursive").checked,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        state.directory = data.directory;
+        state.documents = data.documents;
+        state.git = data.git || state.git;
+        state.activeIndex = 0;
+        editor.value = activeDoc()?.content || "";
+        closeModal("modal-path");
+        updateDirChip();
+        updateGitPill();
+        renderFileList();
+        updateCopySafetyBar();
+        scheduleRender(true);
+      } catch (err) {
+        $("path-modal-error").textContent = err.message;
+        $("path-modal-error").style.display = "block";
+      }
+    });
+
+    const wrap = $("editor-wrap");
+    wrap.addEventListener("dragover", (e) => { e.preventDefault(); wrap.classList.add("dragging"); });
+    wrap.addEventListener("dragleave", () => wrap.classList.remove("dragging"));
+    wrap.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      wrap.classList.remove("dragging");
+      const items = Array.from(e.dataTransfer.items || []);
+      const entries = items.map((it) => it.webkitGetAsEntry && it.webkitGetAsEntry()).filter(Boolean);
+      if (entries.length && entries.some((en) => en.isDirectory)) {
+        let docs = (await Promise.all(entries.map((en) => readEntriesRecursively(en)))).flat();
+        if (docs.length) {
+          if (state.tempDirActive) {
+            try {
+              const firstRel = docs[0]?.rel_path || "";
+              const folderHint = firstRel.includes("/") ? firstRel.split("/")[0] : "";
+              const imported = await syncOpenedToTempDir(docs, folderHint);
+              docs = imported.docs;
+              if (imported.directory) {
+                state.directory = imported.directory;
+                if (imported.git) state.git = imported.git;
+                updateDirChip();
+                updateGitPill();
+              }
+            } catch (err) {
+              showError(err.message);
+            }
+          }
+          state.documents = docs;
+          state.activeIndex = 0;
+          editor.value = activeDoc().content;
+          renderFileList();
+          updateCopySafetyBar();
+          scheduleRender(true);
+        } else {
+          showError("No .md files found inside dropped folder.");
+        }
+      } else {
+        await loadBrowserFiles(e.dataTransfer.files, false);
+      }
+    });
+
+    $("btn-revert-copy").addEventListener("click", () => {
+      const doc = activeDoc();
+      if (!doc || doc.original_content == null) return;
+      doc.content = doc.original_content;
+      editor.value = doc.content;
+      renderFileList();
+      updateCopySafetyBar();
+      scheduleRender(true);
+    });
+
+    async function openSaveModal(allowConfirm) {
+      const doc = activeDoc();
+      if (!doc || !doc.source_path) return;
+      $("save-modal-title").textContent = allowConfirm ? "Confirm Save to Original File" : "Working Copy Diff";
+      $("save-target-note").textContent = allowConfirm
+        ? `Target on disk: ${doc.source_path} (this will overwrite the original file)`
+        : `Comparing working copy against original: ${doc.source_path}`;
+      $("btn-confirm-save").style.display = allowConfirm ? "inline-flex" : "none";
+      $("save-diff-box").textContent = "Computing diff...";
+      openModal("modal-save");
+      try {
+        const resp = await fetch("/api/diff", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source_path: doc.source_path, content: editor.value }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        renderColoredDiff($("save-diff-box"), data.diff);
+      } catch (err) {
+        $("save-diff-box").textContent = err.message;
+      }
+    }
+
+    $("btn-view-diff").addEventListener("click", () => openSaveModal(false));
+    $("btn-save-original").addEventListener("click", () => openSaveModal(true));
+
+    $("btn-confirm-save").addEventListener("click", async () => {
+      const doc = activeDoc();
+      if (!doc || !doc.source_path) return;
+      try {
+        const resp = await fetch("/api/save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source_path: doc.source_path, content: editor.value, confirm: true }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        doc.original_content = editor.value;
+        doc.content = editor.value;
+        if (data.git) state.git = data.git;
+        closeModal("modal-save");
+        updateGitPill();
+        renderFileList();
+        updateCopySafetyBar();
+        setStatus("Saved to original", "ok");
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+
+    $("git-pill").addEventListener("click", async () => {
+      const doc = activeDoc();
+      $("git-modal-title").textContent = `Git (${state.git.branch || "HEAD"})`;
+      $("git-modal-meta").textContent = `Repo root: ${state.git.root || state.directory}`;
+      const canCommit = Boolean(doc && doc.source_path && !isDocDirty(doc));
+      $("git-commit-form").style.display = doc?.source_path ? "flex" : "none";
+      $("btn-confirm-git-commit").style.display = doc?.source_path ? "inline-flex" : "none";
+      $("btn-confirm-git-commit").disabled = !canCommit;
+      $("git-commit-msg").value = doc ? `Update ${doc.name}` : "";
+      if (doc && isDocDirty(doc)) {
+        $("git-modal-meta").textContent += " · Save working copy to original before committing.";
+      }
+      $("git-diff-box").textContent = "Loading git diff...";
+      openModal("modal-git");
+      if (doc?.source_path) {
+        try {
+          const resp = await fetch("/api/git/diff", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ source_path: doc.source_path }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+          renderColoredDiff($("git-diff-box"), data.diff || "(No uncommitted git diff against HEAD)");
+        } catch (err) {
+          $("git-diff-box").textContent = err.message;
+        }
+      } else {
+        $("git-diff-box").textContent = "Select a disk-backed Markdown file to inspect or commit.";
+      }
+    });
+
+    $("btn-confirm-git-commit").addEventListener("click", async () => {
+      const doc = activeDoc();
+      if (!doc || !doc.source_path) return;
+      try {
+        const resp = await fetch("/api/git/commit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            source_path: doc.source_path,
+            message: $("git-commit-msg").value,
+            confirm: true,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        if (data.git) state.git = data.git;
+        closeModal("modal-git");
+        updateGitPill();
+        renderFileList();
+        setStatus("Committed file", "ok");
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+  }
+
+  async function init() {
+    const resp = await fetch("/api/init");
+    const data = await resp.json();
+    $("version-badge").textContent = "v" + data.version;
+    state.themes = data.themes;
+    state.documents = data.documents;
+    state.sampleDocument = data.sample_document;
+    state.directory = data.directory || "";
+    state.tempDirActive = Boolean(data.temp_dir_active);
+    state.loopback = Boolean(data.loopback);
+    state.git = data.git || state.git;
+    state.merge = Boolean(data.merge);
+    state.options = data.defaults;
+    const cliExplicit = new Set(data.explicit_options || []);
+    state.explicitOptions = new Set(cliExplicit);
+    restoreUiState(cliExplicit);
+
+    if (!state.loopback) $("btn-open-path").style.display = "none";
+
+    editor.value = activeDoc()?.content || "";
+    updateDirChip();
+    updateGitPill();
+    renderFileList();
+    updateCopySafetyBar();
+    renderThemes();
+    syncControlsFromOptions();
+    bindControls();
+    wireActions();
+    await renderPreview();
+  }
+
+  init().catch((err) => {
+    setStatus("Init Failed", "err");
+    showError(err.message);
+  });
+})();
