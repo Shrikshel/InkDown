@@ -6,7 +6,8 @@
     directory: "",
     tempDirActive: false,
     loopback: false,
-    library: { folders: [], total_files: 0 },
+    library: { folders: [], total_files: 0, uploaded_files: 0 },
+    libraryExpanded: null,
     git: { available: false, is_repo: false, branch: "", statuses: {} },
     activeIndex: 0,
     merge: false,
@@ -165,6 +166,11 @@
     } else {
       chip.style.display = "none";
     }
+  }
+
+  function updateLibraryBadge() {
+    const count = Number(state.library?.uploaded_files ?? state.library?.total_files ?? 0);
+    $("library-count").textContent = String(count);
   }
 
   function renderFileList() {
@@ -1029,11 +1035,6 @@
       return { docs: data.documents, directory: data.directory, counts: data.counts, git: data.git };
     }
 
-    function updateLibraryBadge() {
-      const count = Number(state.library?.uploaded_files ?? state.library?.total_files ?? 0);
-      $("library-count").textContent = String(count);
-    }
-
     function formatImportSummary(counts) {
       if (!counts) return "";
       const parts = [];
@@ -1054,11 +1055,26 @@
       } catch {}
     }
 
+    function updateLibraryToggleButton(folders) {
+      const btn = $("btn-library-toggle-all");
+      if (!folders.length) {
+        btn.disabled = true;
+        return;
+      }
+      btn.disabled = false;
+      const anyExpanded = folders.some((f) => state.libraryExpanded?.has(f.id));
+      btn.textContent = anyExpanded ? "Collapse All" : "Expand All";
+    }
+
     function renderLibraryModal() {
       const list = $("library-list");
       list.innerHTML = "";
       const q = ($("library-filter").value || "").trim().toLowerCase();
       const folders = state.library?.folders || [];
+      if (state.libraryExpanded === null) {
+        state.libraryExpanded = new Set(folders.length ? [folders[0].id] : []);
+      }
+      updateLibraryToggleButton(folders);
       let shownFiles = 0;
 
       folders.forEach((folder) => {
@@ -1072,21 +1088,44 @@
         });
         if (!matchingFiles.length && !(q && folder.label.toLowerCase().includes(q))) return;
 
+        const isExpanded = Boolean(q) || state.libraryExpanded.has(folder.id);
         const card = document.createElement("div");
-        card.className = "library-folder";
+        card.className = "library-folder" + (isExpanded ? "" : " collapsed");
 
         const head = document.createElement("div");
         head.className = "library-folder-head";
 
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "library-folder-toggle";
+        toggleBtn.setAttribute("aria-expanded", String(isExpanded));
+        toggleBtn.title = "Click to expand or minimize folder";
+
+        const chev = document.createElement("span");
+        chev.className = "library-chevron";
+        chev.textContent = isExpanded ? "▾" : "▸";
+
         const title = document.createElement("div");
         title.className = "library-folder-title";
         const nameSpan = document.createElement("span");
+        nameSpan.className = "library-folder-name";
         nameSpan.textContent = folder.label;
         const metaSpan = document.createElement("span");
         metaSpan.className = "library-folder-meta";
         metaSpan.textContent = `${folder.kind === "workspace" ? "Workspace" : "Uploaded"} · ${folder.file_count} file(s)${folder.updated_at ? " · " + folder.updated_at : ""}`;
+        title.appendChild(chev);
         title.appendChild(nameSpan);
         title.appendChild(metaSpan);
+        toggleBtn.appendChild(title);
+        toggleBtn.addEventListener("click", () => {
+          if (state.libraryExpanded.has(folder.id)) state.libraryExpanded.delete(folder.id);
+          else state.libraryExpanded.add(folder.id);
+          const nowOpen = state.libraryExpanded.has(folder.id);
+          card.classList.toggle("collapsed", !nowOpen);
+          toggleBtn.setAttribute("aria-expanded", String(nowOpen));
+          chev.textContent = nowOpen ? "▾" : "▸";
+          updateLibraryToggleButton(folders);
+        });
 
         const actions = document.createElement("div");
         actions.className = "library-folder-actions";
@@ -1145,7 +1184,7 @@
           actions.appendChild(delBtn);
         }
 
-        head.appendChild(title);
+        head.appendChild(toggleBtn);
         head.appendChild(actions);
         card.appendChild(head);
 
@@ -1256,14 +1295,27 @@
 
     async function openLibraryModal() {
       $("library-filter").value = "";
+      state.libraryExpanded = null;
       await refreshLibrary();
       renderLibraryModal();
       openModal("modal-library");
     }
 
     $("btn-open-library").addEventListener("click", openLibraryModal);
+    $("btn-library-toggle-all").addEventListener("click", () => {
+      const folders = state.library?.folders || [];
+      if (!folders.length) return;
+      const anyExpanded = folders.some((f) => state.libraryExpanded?.has(f.id));
+      state.libraryExpanded = anyExpanded ? new Set() : new Set(folders.map((f) => f.id));
+      renderLibraryModal();
+    });
     $("btn-refresh-library").addEventListener("click", async () => { await refreshLibrary(); renderLibraryModal(); });
     $("library-filter").addEventListener("input", renderLibraryModal);
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        document.querySelectorAll(".modal-backdrop.open").forEach((m) => m.classList.remove("open"));
+      }
+    });
 
     $("btn-add-doc").addEventListener("click", async () => {
       if (activeDoc()) activeDoc().content = editor.value;
