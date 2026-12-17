@@ -25,6 +25,7 @@ from .frontmatter import FRONTMATTER_OPTION_KEYS, parse_frontmatter, render_meta
 from .markdown_ext import (
     DocumentStats,
     TocEntry,
+    apply_title_override,
     extract_title,
     inject_after_opening_h1,
     render_markdown,
@@ -71,6 +72,7 @@ def _compile_css_cached(css_text: str) -> tuple[CSS, FontConfiguration]:
 
 DEFAULT_SANS_STACK = "Ubuntu, 'DejaVu Sans', sans-serif"
 DEFAULT_MONO_STACK = "'Ubuntu Mono', 'DejaVu Sans Mono', monospace"
+HEADER_RIGHT_CHOICES = ("none", "section", "date", "read-on", "revision")
 
 LAYOUT_METRICS = {
     "compact": {
@@ -264,6 +266,23 @@ def _resolve_screen_page_dimensions(paper: str, landscape: bool) -> tuple[float,
     return (max(w, h), min(w, h)) if is_landscape else (w, h)
 
 
+def _resolve_header_right_css(header_right: str, doc_date: str | None = None) -> tuple[str, str]:
+    """Return (CSS content expression, CSS declarations) for the top-right running header slot."""
+    mode = (header_right or "none").strip().lower()
+    if mode not in HEADER_RIGHT_CHOICES:
+        raise ValueError(f"Invalid header_right mode: {header_right!r}")
+    if mode == "none":
+        return "", ""
+    if mode == "section":
+        return "string(section)", "color: var(--muted); font: 600 8pt var(--font-sans);"
+    if mode == "date":
+        date_text = (doc_date or "").strip() or datetime.now().astimezone().strftime("%d %b %Y")
+        return f'"{_escape_css_string(date_text)}"', "color: var(--muted); font: 600 7.8pt var(--font-sans); letter-spacing: .02em;"
+    if mode == "read-on":
+        return '"READ ON: ____ / ____ / ____"', "color: var(--muted); font: 600 7.5pt var(--font-mono); letter-spacing: .03em;"
+    return '"REV: [ ] 1  [ ] 2  [ ] 3"', "color: var(--muted); font: 600 7.5pt var(--font-mono); letter-spacing: .03em;"
+
+
 def build_css(
     palette: Palette,
     layout: str,
@@ -277,6 +296,8 @@ def build_css(
     custom_theme_css: str | None = None,
     *,
     chapter_header: bool = True,
+    header_right: str = "none",
+    doc_date: str | None = None,
     duplex: bool = False,
     punch_mark: bool = False,
     landscape: bool = False,
@@ -311,6 +332,12 @@ def build_css(
         "@top-left { content: string(chapter); color: var(--accent); font: 700 8pt var(--font-sans); }"
         if chapter_header
         else "@top-left { content: none; }"
+    )
+    right_content, right_style = _resolve_header_right_css(header_right, doc_date)
+    top_right_css = (
+        f"@top-right {{ content: {right_content}; {right_style} }}"
+        if right_content
+        else "@top-right { content: none; }"
     )
     footer_content = (
         'content: "PAGE " counter(page, decimal-leading-zero) " / " counter(pages, decimal-leading-zero); '
@@ -377,17 +404,27 @@ def build_css(
             if punch_mark
             else ""
         )
+        duplex_right_inner = (
+            f"@top-left {{ content: {right_content}; {right_style} }}"
+            if right_content
+            else "@top-left { content: none; }"
+        )
+        duplex_left_inner = (
+            f"@top-right {{ content: {right_content}; {right_style} }}"
+            if right_content
+            else "@top-right { content: none; }"
+        )
         duplex_right_top = (
-            "@top-left { content: none; } "
+            f"{duplex_right_inner} "
             "@top-right { content: string(chapter); color: var(--accent); font: 700 8pt var(--font-sans); }"
             if chapter_header
-            else "@top-left { content: none; } @top-right { content: none; }"
+            else f"{duplex_right_inner} @top-right {{ content: none; }}"
         )
         duplex_left_top = (
-            "@top-right { content: none; } "
+            f"{duplex_left_inner} "
             "@top-left { content: string(chapter); color: var(--accent); font: 700 8pt var(--font-sans); }"
             if chapter_header
-            else "@top-right { content: none; } @top-left { content: none; }"
+            else f"{duplex_left_inner} @top-left {{ content: none; }}"
         )
         duplex_rules = f"""
 @page :right {{
@@ -439,6 +476,7 @@ def build_css(
   margin: {base_margin};
   {punch_page_rule}
   {chapter_header_css}
+  {top_right_css}
   {chapter_margin_rule}
   {section_margin_rule}
   {footer_rule}
@@ -519,6 +557,7 @@ def build_parser(defaults: dict[str, Any] | None = None, *, suppress_defaults: b
     add_opt("--no-h1-page-break", action="store_true", help="Do not start H1 headings on new pages")
     add_opt("--no-page-numbers", action="store_true", help="Omit page numbers")
     add_opt("--no-chapter-header", action="store_true", help="Omit the chapter running header on pages 2+")
+    add_opt("--header-right", choices=HEADER_RIGHT_CHOICES, default="none", help="Optional top-right running header on pages 2+")
     add_opt("--header", action="store_true", help=argparse.SUPPRESS)
     add_opt("--no-tint", dest="no_tint", action="store_true", default=True, help="Keep white page and element backgrounds (default)")
     add_opt("--tint", dest="no_tint", action="store_false", help="Enable tinted page and element backgrounds from the theme")
@@ -712,6 +751,11 @@ def _apply_frontmatter_options(
             if style_val not in {"ruled", "dots", "grid", "blank"}:
                 raise ValueError(f"Invalid notes_style in frontmatter: {val!r}")
             setattr(effective, key, style_val)
+        elif key == "header_right":
+            hr_val = str(val).strip().lower()
+            if hr_val not in HEADER_RIGHT_CHOICES:
+                raise ValueError(f"Invalid header_right in frontmatter: {val!r}")
+            setattr(effective, key, hr_val)
         elif key == "margins":
             if isinstance(val, (list, tuple)):
                 parse_margins(val)
@@ -850,6 +894,7 @@ def _render_document_payload(
     args: argparse.Namespace,
     custom_theme_css: str | None,
     stats: DocumentStats,
+    doc_date: str | None = None,
     fast_draft: bool = False,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[bytes, int | None, str, DocumentStats]:
@@ -869,6 +914,8 @@ def _render_document_payload(
         section_label=args.section_label,
         custom_theme_css=custom_theme_css,
         chapter_header=not getattr(args, "no_chapter_header", False),
+        header_right=getattr(args, "header_right", "none"),
+        doc_date=doc_date,
         duplex=args.duplex,
         punch_mark=args.punch_mark,
         landscape=args.landscape,
@@ -981,16 +1028,20 @@ def render_source_to_bytes(
     metadata, body = parse_frontmatter(source)
     eff = _apply_frontmatter_options(args, metadata, explicit_cli or set())
 
-    title = getattr(eff, "title", None) or extract_title(body, fallback_title)
+    override_title = getattr(eff, "title", None)
+    title = override_title or extract_title(body, fallback_title)
     rendered_html, toc_entries, stats = render_markdown(
         body,
         guess_lang=eff.guess_lang,
         line_numbers=eff.line_numbers,
     )
+    if override_title:
+        rendered_html, toc_entries = apply_title_override(rendered_html, override_title, toc_entries)
 
     meta_html = render_meta_banner(metadata)
     toc_html = render_toc(toc_entries, max_depth=eff.toc_depth) if eff.toc else ""
     content = inject_after_opening_h1(rendered_html, meta_html + toc_html)
+    doc_date = str(metadata.get("date") or "").strip() or None
 
     return _render_document_payload(
         content=content,
@@ -999,6 +1050,7 @@ def render_source_to_bytes(
         args=eff,
         custom_theme_css=custom_theme_css,
         stats=stats,
+        doc_date=doc_date,
         fast_draft=fast_draft,
         cancel_check=cancel_check,
     )
@@ -1052,12 +1104,13 @@ def render_merged_sources_to_bytes(
         total_tables += doc_stats.tables
 
     eff = _apply_frontmatter_options(args, first_meta, explicit_cli or set())
-    title = getattr(eff, "title", None) or (first_title if len(sources) == 1 else default_title)
+    override_title = getattr(eff, "title", None)
+    title = override_title or (first_title if len(sources) == 1 else default_title)
 
     prefix_parts: list[str] = []
+    if override_title:
+        prefix_parts.append(f'<div class="merged-cover"><h1>{html.escape(title)}</h1></div>\n')
     if eff.toc:
-        if getattr(eff, "title", None):
-            prefix_parts.append(f'<div class="merged-cover"><h1>{html.escape(title)}</h1></div>\n')
         prefix_parts.append(render_toc(all_toc, max_depth=eff.toc_depth, page_break_after=not eff.no_h1_page_break))
 
     combined_content = "".join(prefix_parts) + "".join(sections)
@@ -1068,6 +1121,7 @@ def render_merged_sources_to_bytes(
         code_blocks=total_code_blocks,
         tables=total_tables,
     )
+    doc_date = str(first_meta.get("date") or "").strip() or None
 
     return _render_document_payload(
         content=combined_content,
@@ -1076,6 +1130,7 @@ def render_merged_sources_to_bytes(
         args=eff,
         custom_theme_css=custom_theme_css,
         stats=combined_stats,
+        doc_date=doc_date,
         fast_draft=fast_draft,
         cancel_check=cancel_check,
     )

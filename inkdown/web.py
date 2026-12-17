@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__
 from .git_utils import build_unified_diff, git_commit_file, git_diff_head, inspect_git_repo
 from .cli import (
+    HEADER_RIGHT_CHOICES,
     LAYOUT_METRICS,
     RenderCancelledError,
     _collect_input_paths,
@@ -283,6 +284,7 @@ def serialize_default_options(args: argparse.Namespace) -> dict[str, Any]:
         "no_h1_page_break": bool(getattr(args, "no_h1_page_break", False)),
         "no_page_numbers": bool(getattr(args, "no_page_numbers", False)),
         "no_chapter_header": bool(getattr(args, "no_chapter_header", False)),
+        "header_right": getattr(args, "header_right", "none"),
         "no_tint": bool(getattr(args, "no_tint", True)),
         "light_code": bool(getattr(args, "light_code", True)),
         "line_numbers": bool(getattr(args, "line_numbers", False)),
@@ -339,6 +341,11 @@ def _build_render_namespace(raw_options: dict[str, Any], *, html_mode: bool) -> 
     if notes_style not in _ALLOWED_NOTES_STYLES:
         raise ValueError(f"Invalid notes_style: {notes_style!r}")
     ns.notes_style = notes_style
+
+    header_right = str(raw_options.get("header_right") or "none").strip().lower()
+    if header_right not in HEADER_RIGHT_CHOICES:
+        raise ValueError(f"Invalid header_right: {header_right!r}")
+    ns.header_right = header_right
 
     ns.title = str(raw_options.get("title") or "").strip() or None
     ns.font = str(raw_options.get("font") or "").strip() or None

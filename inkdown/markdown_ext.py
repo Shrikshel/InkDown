@@ -358,6 +358,34 @@ def render_toc(
     )
 
 
+def apply_title_override(
+    body_html: str,
+    override_title: str | None,
+    toc_entries: list[TocEntry] | None = None,
+) -> tuple[str, list[TocEntry]]:
+    """Replace an opening H1 heading text (or prepend an H1 banner) when an override title is set."""
+    entries = list(toc_entries or [])
+    cleaned = (override_title or "").strip()
+    if not cleaned:
+        return body_html, entries
+
+    escaped = html.escape(cleaned)
+    match = _OPENING_H1_RE.match(body_html)
+    if match:
+        open_match = re.match(r"\A(\s*<h1\b[^>]*>).*?</h1>(\s*)", match.group(1), re.DOTALL)
+        if open_match:
+            replaced = f"{open_match.group(1)}{escaped}</h1>{open_match.group(2)}"
+            new_html = replaced + body_html[match.end() :]
+            if entries and entries[0].level == 1:
+                entries[0] = TocEntry(level=1, slug=entries[0].slug, title=cleaned)
+            return new_html, entries
+
+    slug = _slugify(cleaned, {e.slug for e in entries})
+    new_html = f'<h1 id="{html.escape(slug)}">{escaped}</h1>\n' + body_html
+    entries.insert(0, TocEntry(level=1, slug=slug, title=cleaned))
+    return new_html, entries
+
+
 def inject_after_opening_h1(body_html: str, snippet: str) -> str:
     """Insert snippet right after an opening H1 banner if present, else prepend at top."""
     if not snippet:

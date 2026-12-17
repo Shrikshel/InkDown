@@ -580,6 +580,7 @@ class WebUiTests(unittest.TestCase):
                 self.assertIn('id="btn-open-folder"', page_html)
                 self.assertIn('id="btn-open-path"', page_html)
                 self.assertIn('id="btn-save-original"', page_html)
+                self.assertIn('id="opt-header-right"', page_html)
                 self.assertIn('id="btn-copy-cli"', page_html)
                 self.assertIn('id="mobile-nav"', page_html)
 
@@ -593,6 +594,7 @@ class WebUiTests(unittest.TestCase):
                 self.assertIn("swapToBackFrame", app_js)
                 self.assertIn("renderTwoStagePreview", app_js)
                 self.assertIn("fastDraft: false", app_js)
+                self.assertIn("--header-right", app_js)
                 self.assertIn("persistUiState", app_js)
                 self.assertIn("--no-tint", app_js)
                 self.assertIn("--light-code", app_js)
@@ -931,6 +933,70 @@ class WebUiTests(unittest.TestCase):
         )
         self.assertIn("@top-left { content: none; }", hidden_css)
         self.assertNotIn("@top-right { content: string(chapter);", hidden_css)
+
+    def test_header_right_modes_in_css_and_api(self):
+        sec_css = build_css(PALETTES["nord"], "compact", "A4", True, False, "Title", header_right="section")
+        self.assertIn("@top-right { content: string(section);", sec_css)
+
+        duplex_read_css = build_css(
+            PALETTES["nord"], "compact", "A4", True, False, "Title", header_right="read-on", duplex=True
+        )
+        self.assertIn('@top-left { content: "READ ON: ____ / ____ / ____";', duplex_read_css)
+        self.assertIn('@top-right { content: "READ ON: ____ / ____ / ____";', duplex_read_css)
+
+        rev_css = build_css(PALETTES["nord"], "compact", "A4", True, False, "Title", header_right="revision")
+        self.assertIn('@top-right { content: "REV: [ ] 1  [ ] 2  [ ] 3";', rev_css)
+
+        html_bytes, _ = render_api_payload(
+            {
+                "documents": [
+                    {"name": "d.md", "content": "---\ndate: 2026-12-17\n---\n# Heading\n\nBody.\n", "base_url": "."}
+                ],
+                "format": "html",
+                "options": {"header_right": "date"},
+            }
+        )
+        self.assertIn('@top-right { content: "2026-12-17";', html_bytes.decode("utf-8"))
+
+        with self.assertRaises(ValueError):
+            render_api_payload(
+                {"documents": [{"name": "a.md", "content": "# Hi"}], "options": {"header_right": "bogus"}}
+            )
+
+    def test_title_override_replaces_opening_h1_and_covers_missing_h1(self):
+        replaced_bytes, _ = render_api_payload(
+            {
+                "documents": [{"name": "d.md", "content": "# Original Heading\n\n## Sub\n\nBody.\n", "base_url": "."}],
+                "format": "html",
+                "options": {"title": "Overridden Title", "toc": True},
+            }
+        )
+        replaced_html = replaced_bytes.decode("utf-8")
+        self.assertIn(">Overridden Title</h1>", replaced_html)
+        self.assertNotIn(">Original Heading</h1>", replaced_html)
+        self.assertIn("<span>Overridden Title</span>", replaced_html)
+
+        added_bytes, _ = render_api_payload(
+            {
+                "documents": [{"name": "d.md", "content": "No H1 paragraph only.\n", "base_url": "."}],
+                "format": "html",
+                "options": {"title": "Injected Title"},
+            }
+        )
+        self.assertIn(">Injected Title</h1>", added_bytes.decode("utf-8"))
+
+        merged_bytes, _ = render_api_payload(
+            {
+                "documents": [
+                    {"name": "a.md", "content": "# One\n\nA.\n", "base_url": ".", "included": True},
+                    {"name": "b.md", "content": "# Two\n\nB.\n", "base_url": ".", "included": True},
+                ],
+                "merge": True,
+                "format": "html",
+                "options": {"title": "Packet Cover", "toc": False},
+            }
+        )
+        self.assertIn('<div class="merged-cover"><h1>Packet Cover</h1></div>', merged_bytes.decode("utf-8"))
 
     def test_pdf_render_coordinator_coalesces_superseded_jobs(self):
         import threading

@@ -710,6 +710,7 @@
     if (o.no_h1_page_break) flags.push("--no-h1-page-break");
     if (o.no_page_numbers) flags.push("--no-page-numbers");
     if (o.no_chapter_header) flags.push("--no-chapter-header");
+    if (o.header_right && o.header_right !== "none") flags.push(`--header-right ${o.header_right}`);
     flags.push(o.no_tint === false ? "--tint" : "--no-tint");
     flags.push(o.light_code === false ? "--dark-code" : "--light-code");
     if (o.line_numbers) flags.push("--line-numbers");
@@ -739,6 +740,7 @@
     if (o.toc) lines.push("toc = true");
     if (Number(o.toc_depth) !== 3) lines.push(`toc_depth = ${o.toc_depth}`);
     if (o.no_chapter_header) lines.push("no_chapter_header = true");
+    if (o.header_right && o.header_right !== "none") lines.push(`header_right = "${o.header_right}"`);
     if (o.no_tint === false) lines.push("no_tint = false");
     if (o.light_code === false) lines.push("light_code = false");
     if (o.line_numbers) lines.push("line_numbers = true");
