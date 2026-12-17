@@ -233,7 +233,7 @@
             </div>
           </div>
           <label class="toggle-row"><span>Print Timestamp &amp; Theme Note</span><input type="checkbox" class="switch" id="opt-stamp-enabled" checked></label>
-          <label class="toggle-row" title="Skips multi-pass note sizing while typing; Download/Print always render full PDF">
+          <label class="toggle-row" title="Skips multi-pass note sizing while editing; Download/Print always render full PDF">
             <span>Fast Draft Preview</span><input type="checkbox" class="switch" id="opt-fast-draft">
           </label>
         </div>
@@ -262,6 +262,10 @@
       <div class="preview-stage">
         <iframe id="preview-frame-a" class="preview-frame is-active" title="Live Document Preview"></iframe>
         <iframe id="preview-frame-b" class="preview-frame" title="Live Document Preview Buffer"></iframe>
+        <div class="sync-pill" id="sync-pill" aria-live="polite">
+          <span class="sync-dot"></span>
+          <span id="sync-pill-text">Syncing PDF...</span>
+        </div>
         <div class="preview-loader" id="preview-loader" aria-live="polite">
           <div class="spinner"></div>
           <div class="loader-text" id="loader-text">Rendering PDF...</div>

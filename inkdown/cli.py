@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from weasyprint import CSS, HTML
@@ -41,27 +41,33 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 STYLESHEET_PATH = PACKAGE_DIR / "styles" / "document.css"
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "inkdown" / "config.toml"
 
-_THREAD_STATE = threading.local()
+_WEASYPRINT_LOCK = threading.RLock()
+_SHARED_FONT_CONFIG: FontConfiguration | None = None
+_SHARED_CSS_CACHE: dict[str, CSS] = {}
+
+
+class RenderCancelledError(Exception):
+    """Raised when an in-flight render is superseded by a newer request."""
 
 
 def _get_weasyprint_context() -> tuple[FontConfiguration, dict[str, CSS]]:
-    fc = getattr(_THREAD_STATE, "font_config", None)
-    if fc is None:
-        fc = FontConfiguration()
-        _THREAD_STATE.font_config = fc
-        _THREAD_STATE.css_cache = {}
-    return fc, _THREAD_STATE.css_cache
+    global _SHARED_FONT_CONFIG
+    with _WEASYPRINT_LOCK:
+        if _SHARED_FONT_CONFIG is None:
+            _SHARED_FONT_CONFIG = FontConfiguration()
+        return _SHARED_FONT_CONFIG, _SHARED_CSS_CACHE
 
 
 def _compile_css_cached(css_text: str) -> tuple[CSS, FontConfiguration]:
-    fc, cache = _get_weasyprint_context()
-    compiled = cache.get(css_text)
-    if compiled is None:
-        if len(cache) >= 16:
-            cache.clear()
-        compiled = CSS(string=css_text, font_config=fc)
-        cache[css_text] = compiled
-    return compiled, fc
+    with _WEASYPRINT_LOCK:
+        fc, cache = _get_weasyprint_context()
+        compiled = cache.get(css_text)
+        if compiled is None:
+            if len(cache) >= 24:
+                cache.clear()
+            compiled = CSS(string=css_text, font_config=fc)
+            cache[css_text] = compiled
+        return compiled, fc
 
 DEFAULT_SANS_STACK = "Ubuntu, 'DejaVu Sans', sans-serif"
 DEFAULT_MONO_STACK = "'Ubuntu Mono', 'DejaVu Sans Mono', monospace"
@@ -209,12 +215,53 @@ def parse_margins(raw: str | list[Any] | tuple[Any, ...]) -> tuple[float, float,
     return (nums[0], nums[1], nums[2], nums[3])
 
 
+_PAPER_DIMENSIONS_MM: dict[str, tuple[float, float]] = {
+    "a3": (297.0, 420.0),
+    "a4": (210.0, 297.0),
+    "a5": (148.0, 210.0),
+    "a6": (105.0, 148.0),
+    "b4": (250.0, 353.0),
+    "b5": (176.0, 250.0),
+    "letter": (215.9, 279.4),
+    "legal": (215.9, 355.6),
+    "tabloid": (279.4, 431.8),
+}
+
+
 def _resolve_page_size(paper: str, landscape: bool) -> str:
     cleaned = _validate_css_value(paper.strip(), "paper size")
     lowered = cleaned.lower()
     if landscape and "landscape" not in lowered and "portrait" not in lowered:
         return f"{cleaned} landscape"
     return cleaned
+
+
+def _resolve_screen_page_dimensions(paper: str, landscape: bool) -> tuple[float, float]:
+    """Return physical (width_mm, height_mm) for framing screen HTML previews."""
+    tokens = paper.strip().lower().split()
+    dims = None
+    for tok in tokens:
+        if tok in _PAPER_DIMENSIONS_MM:
+            dims = _PAPER_DIMENSIONS_MM[tok]
+            break
+    if dims is None:
+        nums: list[float] = []
+        for tok in tokens:
+            for unit, scale in (("mm", 1.0), ("cm", 10.0), ("in", 25.4)):
+                if tok.endswith(unit):
+                    try:
+                        nums.append(float(tok[: -len(unit)]) * scale)
+                    except ValueError:
+                        pass
+                    break
+        if len(nums) >= 2:
+            dims = (nums[0], nums[1])
+        else:
+            dims = _PAPER_DIMENSIONS_MM["a4"]
+
+    w, h = dims
+    is_landscape = (landscape and "portrait" not in tokens) or ("landscape" in tokens)
+    return (max(w, h), min(w, h)) if is_landscape else (w, h)
 
 
 def build_css(
@@ -240,6 +287,7 @@ def build_css(
     """Assemble CSS tokens, @page rules, and the base print stylesheet."""
     metrics = LAYOUT_METRICS[layout]
     page_size = _resolve_page_size(paper, landscape)
+    screen_w_mm, screen_h_mm = _resolve_screen_page_dimensions(paper, landscape)
     escaped_title = _escape_css_string(title)
     font_sans = _font_stack(font, DEFAULT_SANS_STACK, "font")
     font_mono = _font_stack(mono_font, DEFAULT_MONO_STACK, "monospace font")
@@ -370,6 +418,9 @@ def build_css(
   --code-pad: {metrics["code_pad"]};
   --cell-pad: {metrics["cell_pad"]};
   --columns: {max(1, columns)};
+  --screen-page-width: {screen_w_mm:g}mm;
+  --screen-page-min-height: {screen_h_mm:g}mm;
+  --screen-page-padding: {top_mm:g}mm {right_mm:g}mm {bottom_mm:g}mm {left_mm:g}mm;
 }}
 {custom_theme_css or ""}
 @page {{
@@ -699,39 +750,68 @@ def _find_note_line_count(
     target_pages: int,
     initial_guess: int,
     notes_style: str,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[int, Any]:
     """Find the maximum note lines fitting within target_pages and return (count, rendered_doc)."""
-    best_doc = None
-    guess = max(1, initial_guess)
+    def _probe(lines: int):
+        if cancel_check and cancel_check():
+            raise RenderCancelledError("Render superseded by newer request")
+        return render_doc(_content_with_notes(content, lines, notes_style), target_pages)
 
-    guess_doc = render_doc(_content_with_notes(content, guess, notes_style), target_pages)
+    guess = max(1, initial_guess)
+    guess_doc = _probe(guess)
+
     if len(guess_doc.pages) <= target_pages:
         low = guess
         best_doc = guess_doc
-        next_doc = render_doc(_content_with_notes(content, guess + 1, notes_style), target_pages)
-        if len(next_doc.pages) > target_pages:
+        rem = _estimate_note_lines_from_doc(guess_doc, False)
+        if rem <= 0:
             return low, best_doc
-        low = guess + 1
-        best_doc = next_doc
-        high = max(low + 2, guess * 2)
-        while True:
-            probe_doc = render_doc(_content_with_notes(content, high, notes_style), target_pages)
-            if len(probe_doc.pages) > target_pages:
-                break
-            low = high
-            best_doc = probe_doc
-            high *= 2
+
+        candidate = low + rem
+        cand_doc = _probe(candidate)
+        if len(cand_doc.pages) <= target_pages:
+            low = candidate
+            best_doc = cand_doc
+            rem2 = _estimate_note_lines_from_doc(cand_doc, False)
+            if rem2 <= 0:
+                return low, best_doc
+            high = low + max(2, rem2 + 2)
+            while True:
+                probe_doc = _probe(high)
+                if len(probe_doc.pages) > target_pages:
+                    break
+                low = high
+                best_doc = probe_doc
+                high += max(4, high - low + 4)
+        else:
+            high = candidate
     else:
-        one_doc = render_doc(_content_with_notes(content, 1, notes_style), target_pages)
-        if len(one_doc.pages) > target_pages:
-            return 0, None
-        low = 1
-        best_doc = one_doc
-        high = guess
+        if guess > 2:
+            near = max(1, guess - 2)
+            near_doc = _probe(near)
+            if len(near_doc.pages) <= target_pages:
+                low = near
+                best_doc = near_doc
+                high = guess
+            else:
+                one_doc = _probe(1)
+                if len(one_doc.pages) > target_pages:
+                    return 0, None
+                low = 1
+                best_doc = one_doc
+                high = near
+        else:
+            one_doc = _probe(1)
+            if len(one_doc.pages) > target_pages:
+                return 0, None
+            low = 1
+            best_doc = one_doc
+            high = guess
 
     while low + 1 < high:
         middle = (low + high) // 2
-        mid_doc = render_doc(_content_with_notes(content, middle, notes_style), target_pages)
+        mid_doc = _probe(middle)
         if len(mid_doc.pages) <= target_pages:
             low = middle
             best_doc = mid_doc
@@ -760,6 +840,7 @@ def _render_document_payload(
     custom_theme_css: str | None,
     stats: DocumentStats,
     fast_draft: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[bytes, int | None, str, DocumentStats]:
     """Render prepared body markup into PDF or HTML bytes and return (payload, pages, theme_name, stats)."""
     theme_name = args.theme or random.choice(list(PALETTES))
@@ -818,6 +899,8 @@ def _render_document_payload(
     compiled_css, font_config = _compile_css_cached(css)
 
     def render_doc(trailing_markup: str, assumed_total: int = 1):
+        if cancel_check and cancel_check():
+            raise RenderCancelledError("Render superseded by newer request")
         rendered_html = make_document(trailing_markup, assumed_total, inline_css=False)
         return HTML(string=rendered_html, base_url=base_url).render(
             stylesheets=[compiled_css],
@@ -843,6 +926,7 @@ def _render_document_payload(
                 target_pages,
                 est,
                 args.notes_style,
+                cancel_check=cancel_check,
             )
             if notes_lines > 0:
                 expected_pages = target_pages
@@ -863,6 +947,8 @@ def _render_document_payload(
                     break
                 total_pages = actual_pages
 
+    if cancel_check and cancel_check():
+        raise RenderCancelledError("Render superseded by newer request")
     total_pages = len(final_doc.pages)
     pdf_bytes = final_doc.write_pdf()
     return pdf_bytes, total_pages, palette.name, stats
@@ -877,6 +963,7 @@ def render_source_to_bytes(
     custom_theme_css: str | None = None,
     explicit_cli: set[str] | None = None,
     fast_draft: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[bytes, int | None, str, DocumentStats]:
     """Render a single Markdown document into PDF or HTML bytes in memory."""
     metadata, body = parse_frontmatter(source)
@@ -901,6 +988,7 @@ def render_source_to_bytes(
         custom_theme_css=custom_theme_css,
         stats=stats,
         fast_draft=fast_draft,
+        cancel_check=cancel_check,
     )
 
 
@@ -912,6 +1000,7 @@ def render_merged_sources_to_bytes(
     custom_theme_css: str | None = None,
     explicit_cli: set[str] | None = None,
     fast_draft: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[bytes, int | None, str, DocumentStats]:
     """Merge multiple (fallback_title, raw_markdown, base_url) tuples into PDF or HTML bytes."""
     used_slugs: set[str] = set()
@@ -976,6 +1065,7 @@ def render_merged_sources_to_bytes(
         custom_theme_css=custom_theme_css,
         stats=combined_stats,
         fast_draft=fast_draft,
+        cancel_check=cancel_check,
     )
 
 

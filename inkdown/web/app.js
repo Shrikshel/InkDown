@@ -18,9 +18,12 @@
     explicitOptions: new Set(),
     activeBlobUrl: null,
     activeFrameSlot: "a",
+    activePreviewKind: "html",
     lastPdfBlob: null,
     abortController: null,
+    pdfAbortController: null,
     debounceTimer: null,
+    bgPdfTimer: null,
     filterText: "",
   };
 
@@ -57,6 +60,7 @@
         explicitOptions: Array.from(state.explicitOptions),
         quickRender: state.quickRender,
         fastDraft: state.fastDraft,
+        fastDraftOptInV2: true,
         format: state.format,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
@@ -81,7 +85,9 @@
         }
       }
       if (typeof saved?.quickRender === "boolean") state.quickRender = saved.quickRender;
-      if (typeof saved?.fastDraft === "boolean") state.fastDraft = saved.fastDraft;
+      if (saved?.fastDraftOptInV2 === true && typeof saved?.fastDraft === "boolean") {
+        state.fastDraft = saved.fastDraft;
+      }
       if (saved?.format === "pdf" || saved?.format === "html") state.format = saved.format;
     } catch {}
   }
@@ -95,6 +101,11 @@
     $("loader-text").textContent = text;
     $("preview-loader").classList.toggle("show", active);
     $("btn-generate-big").disabled = active;
+  }
+
+  function setSyncing(active, text = "Syncing PDF...") {
+    $("sync-pill-text").textContent = text;
+    $("sync-pill").classList.toggle("show", active);
   }
 
   function showError(msg) {
@@ -355,6 +366,10 @@
       $(id).addEventListener("change", () => {
         state.options[key] = !$(id).checked;
         state.explicitOptions.add(key);
+        if (key === "no_notes" && !state.options.no_notes && state.fastDraft) {
+          state.fastDraft = false;
+          $("opt-fast-draft").checked = false;
+        }
         scheduleRender(true);
       });
     };
@@ -385,6 +400,10 @@
         const style = btn.dataset.notesStyle;
         state.options.notes_style = style;
         state.explicitOptions.add("notes_style");
+        if (state.fastDraft) {
+          state.fastDraft = false;
+          $("opt-fast-draft").checked = false;
+        }
         document.querySelectorAll("#notes-cards .notes-card").forEach((b) => b.classList.toggle("active", b === btn));
         scheduleRender(true);
       });
@@ -423,19 +442,36 @@
     });
   }
 
+  function cancelPendingBackgroundPdf() {
+    clearTimeout(state.bgPdfTimer);
+    if (state.pdfAbortController) {
+      state.pdfAbortController.abort();
+      state.pdfAbortController = null;
+    }
+    setSyncing(false);
+  }
+
   function scheduleRender(immediate = false) {
     persistUiState();
     clearTimeout(state.debounceTimer);
+    cancelPendingBackgroundPdf();
+    state.lastPdfBlob = null;
     if (!state.quickRender) {
       state.pendingChanges = true;
       setStatus("Pending", "busy");
       updateManualBar();
       return;
     }
-    state.debounceTimer = setTimeout(() => renderPreview(), immediate ? 30 : 320);
+    state.debounceTimer = setTimeout(() => {
+      if (state.format === "pdf") {
+        renderTwoStagePreview(immediate);
+      } else {
+        renderPreview({ showOverlay: false });
+      }
+    }, immediate ? 30 : 200);
   }
 
-  async function requestRender({ format = state.format, fastDraft = state.fastDraft } = {}) {
+  async function requestRender({ format = state.format, fastDraft = state.fastDraft, signal = undefined } = {}) {
     if (activeDoc()) activeDoc().content = editor.value;
     const body = {
       documents: state.documents,
@@ -450,84 +486,173 @@
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: state.abortController?.signal,
+      signal: signal || state.abortController?.signal,
     });
     if (!resp.ok) {
       let errMsg = `HTTP ${resp.status}`;
+      let cancelled = resp.status === 409;
       try {
         const json = await resp.json();
         if (json.error) errMsg = json.error;
+        if (json.cancelled) cancelled = true;
       } catch {}
-      throw new Error(errMsg);
+      const err = new Error(errMsg);
+      if (cancelled) err.name = "AbortError";
+      throw err;
     }
     const blob = await resp.blob();
     return { blob, headers: resp.headers };
   }
 
-  async function renderPreview() {
+  async function applyRenderedFrame({ blob, headers, fmt, reqId }) {
+    const targetFrame = backFrame();
+    const prevUrl = state.activeBlobUrl;
+    const nextUrl = URL.createObjectURL(blob);
+
+    const frameLoaded = new Promise((resolve) => {
+      targetFrame.addEventListener("load", resolve, { once: true });
+      setTimeout(resolve, 450);
+    });
+
+    const prevKind = state.activePreviewKind;
+    let prevScrollTop = 0;
+    if (fmt === "html" && prevKind === "html") {
+      try {
+        const prevDoc = currentFrame().contentDocument;
+        if (prevDoc) prevScrollTop = prevDoc.documentElement.scrollTop || 0;
+      } catch {}
+    }
+
+    if (fmt === "pdf") {
+      state.lastPdfBlob = blob;
+      targetFrame.removeAttribute("srcdoc");
+      targetFrame.src = nextUrl + "#navpanes=0";
+    } else {
+      const htmlText = await blob.text();
+      targetFrame.removeAttribute("src");
+      targetFrame.srcdoc = htmlText;
+    }
+    await frameLoaded;
+    if (reqId !== state.renderSeq) {
+      URL.revokeObjectURL(nextUrl);
+      return false;
+    }
+
+    if (fmt === "html" && prevKind === "html" && prevScrollTop > 0) {
+      try {
+        const nextWin = targetFrame.contentWindow;
+        if (nextWin) nextWin.scrollTo(0, prevScrollTop);
+      } catch {}
+    }
+
+    swapToBackFrame();
+    state.activePreviewKind = fmt;
+    state.activeBlobUrl = nextUrl;
+    if (prevUrl) setTimeout(() => URL.revokeObjectURL(prevUrl), 500);
+
+    const pages = headers.get("X-Pages");
+    const words = headers.get("X-Words") || "-";
+    const readMin = headers.get("X-Reading-Minutes") || "-";
+    const theme = headers.get("X-Theme") || "-";
+    const ms = headers.get("X-Render-Ms") || "-";
+    state.pendingChanges = false;
+
+    $("stat-pages").textContent = "Pages: " + (pages || "Draft");
+    $("stat-words").textContent = "Words: " + words;
+    $("stat-read").textContent = "Read: ~" + readMin + " min";
+    $("stat-theme").textContent = "Theme: " + theme;
+    updateManualBar();
+    return { ms };
+  }
+
+  async function renderTwoStagePreview(immediate = false) {
     if (!state.documents.length) return;
+    cancelPendingBackgroundPdf();
     if (state.abortController) state.abortController.abort();
     state.abortController = new AbortController();
     const reqId = ++state.renderSeq;
-    setStatus("Rendering...", "busy");
-    setLoading(true, state.format === "html" ? "Rendering HTML..." : "Rendering PDF...");
+    setStatus("Drafting...", "busy");
+    setLoading(false);
     showError("");
 
     try {
-      const { blob, headers } = await requestRender({ format: state.format, fastDraft: state.fastDraft });
-      if (reqId !== state.renderSeq) return;
-
-      const targetFrame = backFrame();
-      const prevUrl = state.activeBlobUrl;
-      const nextUrl = URL.createObjectURL(blob);
-
-      const frameLoaded = new Promise((resolve) => {
-        targetFrame.addEventListener("load", resolve, { once: true });
-        setTimeout(resolve, 450);
+      const htmlRes = await requestRender({
+        format: "html",
+        fastDraft: true,
+        signal: state.abortController.signal,
       });
+      if (reqId !== state.renderSeq) return;
+      const applied = await applyRenderedFrame({
+        blob: htmlRes.blob,
+        headers: htmlRes.headers,
+        fmt: "html",
+        reqId,
+      });
+      if (!applied || reqId !== state.renderSeq) return;
+      setStatus(`HTML ${applied.ms}ms · syncing PDF`, "busy");
+      setSyncing(true, "Syncing PDF...");
 
-      if (state.format === "pdf") {
-        state.lastPdfBlob = blob;
-        targetFrame.removeAttribute("srcdoc");
-        targetFrame.src = nextUrl + "#navpanes=0";
-      } else {
-        const htmlText = await blob.text();
-        targetFrame.removeAttribute("src");
-        targetFrame.srcdoc = htmlText;
-      }
-      await frameLoaded;
-      if (reqId !== state.renderSeq) {
-        URL.revokeObjectURL(nextUrl);
-        return;
-      }
-
-      // Preserve HTML scroll offset across refreshes when in HTML view
-      if (state.format === "html") {
+      state.bgPdfTimer = setTimeout(async () => {
+        if (reqId !== state.renderSeq || state.format !== "pdf") {
+          setSyncing(false);
+          return;
+        }
+        state.pdfAbortController = new AbortController();
         try {
-          const prevDoc = currentFrame().contentDocument;
-          const nextWin = targetFrame.contentWindow;
-          if (prevDoc && nextWin) nextWin.scrollTo(0, prevDoc.documentElement.scrollTop || 0);
-        } catch {}
-      }
+          const pdfRes = await requestRender({
+            format: "pdf",
+            fastDraft: state.fastDraft,
+            signal: state.pdfAbortController.signal,
+          });
+          if (reqId !== state.renderSeq || state.format !== "pdf") return;
+          const pdfApplied = await applyRenderedFrame({
+            blob: pdfRes.blob,
+            headers: pdfRes.headers,
+            fmt: "pdf",
+            reqId,
+          });
+          if (!pdfApplied) return;
+          setSyncing(false);
+          setStatus(`Ready · ${pdfApplied.ms} ms`, "ok");
+        } catch (err) {
+          if (err.name === "AbortError") return;
+          if (reqId === state.renderSeq) {
+            setSyncing(false);
+            setStatus("PDF Sync Failed", "err");
+            showError(err.message);
+          }
+        }
+      }, immediate ? 250 : 850);
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      setSyncing(false);
+      setStatus("Error", "err");
+      showError(err.message);
+    }
+  }
 
-      swapToBackFrame();
-      state.activeBlobUrl = nextUrl;
-      if (prevUrl) setTimeout(() => URL.revokeObjectURL(prevUrl), 500);
+  async function renderPreview({ showOverlay = true } = {}) {
+    if (!state.documents.length) return;
+    cancelPendingBackgroundPdf();
+    if (state.abortController) state.abortController.abort();
+    state.abortController = new AbortController();
+    const reqId = ++state.renderSeq;
+    const fmt = state.format;
+    setStatus("Rendering...", "busy");
+    if (showOverlay) setLoading(true, fmt === "html" ? "Rendering HTML..." : "Rendering PDF...");
+    showError("");
 
-      const pages = headers.get("X-Pages");
-      const words = headers.get("X-Words") || "-";
-      const readMin = headers.get("X-Reading-Minutes") || "-";
-      const theme = headers.get("X-Theme") || "-";
-      const ms = headers.get("X-Render-Ms") || "-";
-      state.pendingChanges = false;
-
-      $("stat-pages").textContent = "Pages: " + (pages || "HTML");
-      $("stat-words").textContent = "Words: " + words;
-      $("stat-read").textContent = "Read: ~" + readMin + " min";
-      $("stat-theme").textContent = "Theme: " + theme;
-      setStatus(`Ready · ${ms} ms`, "ok");
+    try {
+      const { blob, headers } = await requestRender({
+        format: fmt,
+        fastDraft: state.fastDraft,
+        signal: state.abortController.signal,
+      });
+      if (reqId !== state.renderSeq) return;
+      const applied = await applyRenderedFrame({ blob, headers, fmt, reqId });
+      if (!applied) return;
+      setStatus(`Ready · ${applied.ms} ms`, "ok");
       setLoading(false);
-      updateManualBar();
     } catch (err) {
       if (err.name === "AbortError") return;
       if (reqId === state.renderSeq) setLoading(false);
@@ -723,15 +848,20 @@
       state.format = "pdf";
       $("mode-pdf").classList.add("active");
       $("mode-html").classList.remove("active");
+      persistUiState();
       updateManualBar();
-      scheduleRender(true);
+      if (state.quickRender) renderPreview({ showOverlay: true });
+      else scheduleRender(true);
     });
     $("mode-html").addEventListener("click", () => {
       state.format = "html";
       $("mode-html").classList.add("active");
       $("mode-pdf").classList.remove("active");
+      cancelPendingBackgroundPdf();
+      persistUiState();
       updateManualBar();
-      scheduleRender(true);
+      if (state.quickRender) renderPreview({ showOverlay: false });
+      else scheduleRender(true);
     });
 
     const setView = (mode) => {
@@ -787,6 +917,7 @@
 
     $("btn-download-pdf").addEventListener("click", async () => {
       try {
+        cancelPendingBackgroundPdf();
         let blob = state.lastPdfBlob;
         if (state.pendingChanges || state.fastDraft || state.format !== "pdf" || !blob) {
           setStatus("Preparing PDF...", "busy");
@@ -798,6 +929,7 @@
         }
         downloadBlob(blob, baseFileStem() + ".pdf");
       } catch (err) {
+        if (err.name === "AbortError") return;
         setLoading(false);
         setStatus("Error", "err");
         showError(err.message);
@@ -807,13 +939,14 @@
     // Always prints the generated PDF (never prints HTML preview)
     $("btn-print").addEventListener("click", async () => {
       try {
-        if (state.pendingChanges || state.format !== "pdf" || state.fastDraft || !state.lastPdfBlob) {
+        cancelPendingBackgroundPdf();
+        if (state.pendingChanges || state.format !== "pdf" || state.fastDraft || !state.lastPdfBlob || state.activePreviewKind !== "pdf") {
           state.format = "pdf";
           $("mode-pdf").classList.add("active");
           $("mode-html").classList.remove("active");
           const prevFast = state.fastDraft;
           state.fastDraft = false;
-          await renderPreview();
+          await renderPreview({ showOverlay: true });
           state.fastDraft = prevFast;
         }
         const active = currentFrame();
@@ -824,6 +957,7 @@
           if (state.activeBlobUrl) window.open(state.activeBlobUrl, "_blank");
         }
       } catch (err) {
+        if (err.name === "AbortError") return;
         showError(err.message);
       }
     });
@@ -1233,7 +1367,11 @@
     syncControlsFromOptions();
     bindControls();
     wireActions();
-    await renderPreview();
+    if (state.format === "pdf") {
+      await renderTwoStagePreview(true);
+    } else {
+      await renderPreview({ showOverlay: false });
+    }
   }
 
   init().catch((err) => {

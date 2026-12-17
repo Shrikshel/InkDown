@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import os
@@ -12,13 +13,14 @@ import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .git_utils import build_unified_diff, git_commit_file, git_diff_head, inspect_git_repo
 from .cli import (
     LAYOUT_METRICS,
+    RenderCancelledError,
     _collect_input_paths,
     build_parser,
     parse_margins,
@@ -366,7 +368,11 @@ def _build_render_namespace(raw_options: dict[str, Any], *, html_mode: bool) -> 
     return ns, theme_css
 
 
-def render_api_payload(payload: dict[str, Any]) -> tuple[bytes, dict[str, str]]:
+def render_api_payload(
+    payload: dict[str, Any],
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[bytes, dict[str, str]]:
     """Validate a Web UI render request and return (rendered_bytes, response_headers)."""
     if not isinstance(payload, dict):
         raise ValueError("Request body must be a JSON object")
@@ -411,6 +417,7 @@ def render_api_payload(payload: dict[str, Any]) -> tuple[bytes, dict[str, str]]:
             custom_theme_css=custom_theme_css,
             explicit_cli=explicit_set,
             fast_draft=fast_draft,
+            cancel_check=cancel_check,
         )
     else:
         active_idx = int(payload.get("active_index", 0))
@@ -425,6 +432,7 @@ def render_api_payload(payload: dict[str, Any]) -> tuple[bytes, dict[str, str]]:
             custom_theme_css=custom_theme_css,
             explicit_cli=explicit_set,
             fast_draft=fast_draft,
+            cancel_check=cancel_check,
         )
     elapsed_ms = max(1, round((time.perf_counter() - started) * 1000))
 
@@ -443,6 +451,87 @@ def render_api_payload(payload: dict[str, Any]) -> tuple[bytes, dict[str, str]]:
     return data, headers
 
 
+@dataclass
+class _PdfJob:
+    payload: dict[str, Any]
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    done_event: threading.Event = field(default_factory=threading.Event)
+    result: tuple[bytes, dict[str, str]] | None = None
+    error: BaseException | None = None
+
+
+class PdfRenderCoordinator:
+    """Latest-wins single-worker PDF renderer preventing GIL thrashing and stale queues."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._pending: _PdfJob | None = None
+        self._active: _PdfJob | None = None
+        self._closed = False
+        self._worker = threading.Thread(target=self._run, daemon=True, name="inkdown-pdf-worker")
+        self._worker.start()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while self._pending is None and not self._closed:
+                    self._cond.wait()
+                if self._closed and self._pending is None:
+                    return
+                job = self._pending
+                self._pending = None
+                self._active = job
+
+            if job is None:
+                continue
+            try:
+                if job.cancel_event.is_set():
+                    raise RenderCancelledError("Render superseded by newer request")
+                job.result = render_api_payload(job.payload, cancel_check=job.cancel_event.is_set)
+            except BaseException as exc:
+                job.error = exc
+            finally:
+                with self._cond:
+                    self._active = None
+                job.done_event.set()
+
+    def render(self, payload: dict[str, Any]) -> tuple[bytes, dict[str, str]]:
+        fmt = str(payload.get("format") or "pdf").strip().lower()
+        if fmt == "html":
+            return render_api_payload(payload)
+
+        job = _PdfJob(payload=payload)
+        with self._cond:
+            if self._closed:
+                raise RenderCancelledError("Render server is shutting down")
+            if self._pending is not None:
+                self._pending.cancel_event.set()
+                self._pending.error = RenderCancelledError("Render superseded by newer request")
+                self._pending.done_event.set()
+            if self._active is not None:
+                self._active.cancel_event.set()
+            self._pending = job
+            self._cond.notify_all()
+
+        job.done_event.wait()
+        if job.error is not None:
+            raise job.error
+        assert job.result is not None
+        return job.result
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            if self._pending is not None:
+                self._pending.cancel_event.set()
+                self._pending.error = RenderCancelledError("Render server is shutting down")
+                self._pending.done_event.set()
+                self._pending = None
+            if self._active is not None:
+                self._active.cancel_event.set()
+            self._cond.notify_all()
+
+
 def create_server(
     host: str,
     port: int,
@@ -453,6 +542,7 @@ def create_server(
     loopback = disk_access_enabled(host, bool(getattr(args, "allow_disk_access", False)))
     temp_root = get_temp_bind_dir() if loopback else None
     initial_docs, initial_dir = load_initial_documents(args)
+    pdf_coordinator = PdfRenderCoordinator()
 
     path_lock = threading.Lock()
     allowed_source_paths: set[Path] = {
@@ -559,7 +649,7 @@ def create_server(
                 payload = self._read_json()
 
                 if path == "/api/render":
-                    data, headers = render_api_payload(payload)
+                    data, headers = pdf_coordinator.render(payload)
                     content_type = headers.pop("Content-Type")
                     self._send(HTTPStatus.OK, data, content_type, headers)
                     return
@@ -651,6 +741,8 @@ def create_server(
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 return
+            except RenderCancelledError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc), "cancelled": True})
             except PermissionError as exc:
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
             except FileNotFoundError as exc:
@@ -662,6 +754,10 @@ def create_server(
 
     class QuietThreadingHTTPServer(ThreadingHTTPServer):
         daemon_threads = True
+
+        def server_close(self) -> None:
+            pdf_coordinator.close()
+            super().server_close()
 
         def handle_error(self, request, client_address) -> None:
             import sys

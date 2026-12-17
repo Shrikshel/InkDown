@@ -20,6 +20,36 @@ body {
   margin: 0;
 }
 
+@media screen {
+  html {
+    background: #2b313a;
+    padding: 18px 14px 28px;
+    min-height: 100%;
+  }
+
+  body {
+    width: min(var(--screen-page-width, 210mm), 100%);
+    min-height: var(--screen-page-min-height, 297mm);
+    margin: 0 auto;
+    padding: var(--screen-page-padding, 12mm 19mm 14mm 19mm);
+    background: var(--paper);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 6px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+  }
+}
+
+@media screen and (max-width: 720px) {
+  html {
+    padding: 10px 6px 18px;
+  }
+
+  body {
+    padding: 14px;
+    border-radius: 4px;
+  }
+}
+
 .document {
   max-width: 100%;
   overflow-wrap: break-word;
@@ -29,12 +59,12 @@ body {
   column-count: var(--columns);
   column-gap: 4.5mm;
   column-rule: .45px solid var(--border);
+  column-fill: auto;
 }
 
 .document.has-columns > h1:first-of-type,
 .document.has-columns .doc-meta,
-.document.has-columns .toc,
-.document.has-columns hr {
+.document.has-columns .toc {
   column-span: all;
 }
 

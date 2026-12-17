@@ -215,6 +215,37 @@ class TitleAndCssTests(unittest.TestCase):
         self.assertIn("margin: 12mm 19mm 14mm 19mm;", single_col)
         self.assertIn("margin: 12mm 6mm 14mm 6mm;", multi_col)
 
+    def test_multicolumn_flows_past_hr_without_spanning(self):
+        from weasyprint import CSS, HTML
+
+        css = build_css(PALETTES["ocean"], "compact", "A4", True, False, "Title", columns=2)
+        self.assertIn("column-fill: auto;", css)
+        self.assertNotIn(".document.has-columns hr", css)
+
+        html_doc = (
+            '<!doctype html><html><body><main class="document has-columns">'
+            "<h1>Title</h1><p>First block.</p><hr><p>Second block.</p>"
+            "</main></body></html>"
+        )
+        rendered = HTML(string=html_doc).render(stylesheets=[CSS(string=css)])
+        boxes: list[tuple[str, float, float]] = []
+
+        def collect(box):
+            tag = getattr(box, "element_tag", None)
+            if type(box).__name__ == "BlockBox" and tag in {"h1", "hr", "p"}:
+                boxes.append((tag, float(box.position_x), float(box.width)))
+            for child in getattr(box, "children", ()):
+                collect(child)
+
+        collect(rendered.pages[0]._page_box)
+        by_tag = {tag: [] for tag in ("h1", "hr", "p")}
+        for tag, x, w in boxes:
+            by_tag[tag].append((x, w))
+
+        self.assertGreater(by_tag["h1"][0][1], by_tag["hr"][0][1] * 1.5)
+        self.assertAlmostEqual(by_tag["hr"][0][1], by_tag["p"][0][1], places=1)
+        self.assertAlmostEqual(by_tag["p"][0][0], by_tag["p"][1][0], places=1)
+
     def test_parse_margins_and_build_css_override(self):
         self.assertEqual(parse_margins("10"), (10.0, 10.0, 10.0, 10.0))
         self.assertEqual(parse_margins("10mm, 6mm"), (10.0, 6.0, 10.0, 6.0))
@@ -544,6 +575,7 @@ class WebUiTests(unittest.TestCase):
                 self.assertIn('name="quick-render"', page_html)
                 self.assertIn('id="btn-generate-big"', page_html)
                 self.assertIn('id="preview-loader"', page_html)
+                self.assertIn('id="sync-pill"', page_html)
                 self.assertIn('data-opt-tab="theme"', page_html)
                 self.assertIn('id="btn-open-folder"', page_html)
                 self.assertIn('id="btn-open-path"', page_html)
@@ -559,6 +591,8 @@ class WebUiTests(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 app_js = resp.read().decode("utf-8")
                 self.assertIn("swapToBackFrame", app_js)
+                self.assertIn("renderTwoStagePreview", app_js)
+                self.assertIn("fastDraft: false", app_js)
                 self.assertIn("persistUiState", app_js)
                 self.assertIn("--no-tint", app_js)
                 self.assertIn("--light-code", app_js)
@@ -875,6 +909,69 @@ class WebUiTests(unittest.TestCase):
             self.assertEqual(build_parser().prog, "inkdown")
         with patch("sys.argv", ["python -m inkdown"]):
             self.assertEqual(build_parser().prog, "inkdown")
+
+    def test_screen_css_frames_paper_sheet_dimensions(self):
+        css_a5 = build_css(PALETTES["nord"], "compact", "A5", True, False, "Title")
+        css_land = build_css(PALETTES["nord"], "compact", "A4", True, False, "Title", landscape=True)
+        self.assertIn("--screen-page-width: 148mm;", css_a5)
+        self.assertIn("--screen-page-min-height: 210mm;", css_a5)
+        self.assertIn("--screen-page-padding: 12mm 19mm 14mm 19mm;", css_a5)
+        self.assertIn("@media screen {", css_a5)
+        self.assertIn("--screen-page-width: 297mm;", css_land)
+        self.assertIn("--screen-page-min-height: 210mm;", css_land)
+
+    def test_pdf_render_coordinator_coalesces_superseded_jobs(self):
+        import threading
+        from inkdown.cli import RenderCancelledError
+        from inkdown.web import PdfRenderCoordinator
+
+        coord = PdfRenderCoordinator()
+        started_first = threading.Event()
+        release_first = threading.Event()
+        seen_calls: list[str] = []
+
+        def fake_render(payload, *, cancel_check=None):
+            text = payload["documents"][0]["content"]
+            seen_calls.append(text)
+            if text == "first":
+                started_first.set()
+                release_first.wait(timeout=2.0)
+                if cancel_check and cancel_check():
+                    raise RenderCancelledError("cancelled")
+            return b"%PDF-ok", {"Content-Type": "application/pdf"}
+
+        try:
+            with patch("inkdown.web.render_api_payload", side_effect=fake_render):
+                results: dict[str, object] = {}
+
+                def run_job(label: str):
+                    try:
+                        results[label] = coord.render({"documents": [{"name": "a.md", "content": label}], "format": "pdf"})
+                    except Exception as exc:
+                        results[label] = exc
+
+                t1 = threading.Thread(target=run_job, args=("first",))
+                t1.start()
+                self.assertTrue(started_first.wait(timeout=2.0))
+
+                t2 = threading.Thread(target=run_job, args=("second",))
+                t3 = threading.Thread(target=run_job, args=("third",))
+                t2.start()
+                # Wait briefly so t2 queues before t3 supersedes it cleanly
+                threading.Event().wait(0.05)
+                t3.start()
+                release_first.set()
+
+                t1.join(timeout=3.0)
+                t2.join(timeout=3.0)
+                t3.join(timeout=3.0)
+
+            self.assertIsInstance(results["first"], RenderCancelledError)
+            self.assertIsInstance(results["second"], RenderCancelledError)
+            self.assertIsInstance(results["third"], tuple)
+            self.assertEqual(seen_calls, ["first", "third"])
+        finally:
+            coord.close()
 
 
 if __name__ == "__main__":
