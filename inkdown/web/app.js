@@ -6,6 +6,7 @@
     directory: "",
     tempDirActive: false,
     loopback: false,
+    library: { folders: [], total_files: 0 },
     git: { available: false, is_repo: false, branch: "", statuses: {} },
     activeIndex: 0,
     merge: false,
@@ -1025,8 +1026,244 @@
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-      return { docs: data.documents, directory: data.directory, git: data.git };
+      return { docs: data.documents, directory: data.directory, counts: data.counts, git: data.git };
     }
+
+    function updateLibraryBadge() {
+      const count = Number(state.library?.uploaded_files ?? state.library?.total_files ?? 0);
+      $("library-count").textContent = String(count);
+    }
+
+    function formatImportSummary(counts) {
+      if (!counts) return "";
+      const parts = [];
+      if (counts.added) parts.push(`${counts.added} added`);
+      if (counts.updated) parts.push(`${counts.updated} updated`);
+      if (counts.unchanged) parts.push(`${counts.unchanged} unchanged`);
+      return parts.join(", ");
+    }
+
+    async function refreshLibrary() {
+      if (!state.loopback) return;
+      try {
+        const resp = await fetch("/api/workspace/library");
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        state.library = data;
+        updateLibraryBadge();
+      } catch {}
+    }
+
+    function renderLibraryModal() {
+      const list = $("library-list");
+      list.innerHTML = "";
+      const q = ($("library-filter").value || "").trim().toLowerCase();
+      const folders = state.library?.folders || [];
+      let shownFiles = 0;
+
+      folders.forEach((folder) => {
+        const matchingFiles = folder.files.filter((f) => {
+          if (!q) return true;
+          return (
+            folder.label.toLowerCase().includes(q) ||
+            f.rel_path.toLowerCase().includes(q) ||
+            f.checksum.toLowerCase().includes(q)
+          );
+        });
+        if (!matchingFiles.length && !(q && folder.label.toLowerCase().includes(q))) return;
+
+        const card = document.createElement("div");
+        card.className = "library-folder";
+
+        const head = document.createElement("div");
+        head.className = "library-folder-head";
+
+        const title = document.createElement("div");
+        title.className = "library-folder-title";
+        const nameSpan = document.createElement("span");
+        nameSpan.textContent = folder.label;
+        const metaSpan = document.createElement("span");
+        metaSpan.className = "library-folder-meta";
+        metaSpan.textContent = `${folder.kind === "workspace" ? "Workspace" : "Uploaded"} · ${folder.file_count} file(s)${folder.updated_at ? " · " + folder.updated_at : ""}`;
+        title.appendChild(nameSpan);
+        title.appendChild(metaSpan);
+
+        const actions = document.createElement("div");
+        actions.className = "library-folder-actions";
+
+        const loadBtn = document.createElement("button");
+        loadBtn.type = "button";
+        loadBtn.className = "small primary";
+        loadBtn.textContent = "Load Folder";
+        loadBtn.addEventListener("click", async () => {
+          try {
+            const resp = await fetch("/api/open-dir", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ path: folder.path, recursive: true }),
+            });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+            state.directory = data.directory;
+            state.documents = data.documents;
+            state.git = data.git || state.git;
+            state.activeIndex = 0;
+            editor.value = activeDoc()?.content || "";
+            closeModal("modal-library");
+            updateDirChip();
+            updateGitPill();
+            renderFileList();
+            updateCopySafetyBar();
+            scheduleRender(true);
+          } catch (err) {
+            showError(err.message);
+          }
+        });
+        actions.appendChild(loadBtn);
+
+        if (folder.deletable) {
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "small warn-btn";
+          delBtn.textContent = "Delete";
+          delBtn.addEventListener("click", async () => {
+            try {
+              const resp = await fetch("/api/workspace/delete", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ path: folder.path }),
+              });
+              const data = await resp.json();
+              if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+              state.library = data.library;
+              updateLibraryBadge();
+              renderLibraryModal();
+            } catch (err) {
+              showError(err.message);
+            }
+          });
+          actions.appendChild(delBtn);
+        }
+
+        head.appendChild(title);
+        head.appendChild(actions);
+        card.appendChild(head);
+
+        const filesWrap = document.createElement("div");
+        filesWrap.className = "library-files";
+        matchingFiles.forEach((f) => {
+          shownFiles += 1;
+          const row = document.createElement("div");
+          row.className = "library-file-row";
+
+          const pathEl = document.createElement("span");
+          pathEl.className = "library-file-path";
+          pathEl.textContent = f.rel_path;
+          pathEl.title = f.source_path;
+
+          const right = document.createElement("div");
+          right.className = "library-file-right";
+
+          if (f.duplicate) {
+            const dup = document.createElement("span");
+            dup.className = "dup-badge";
+            dup.textContent = "DUP";
+            dup.title = "Identical SHA-256 checksum exists in another file";
+            right.appendChild(dup);
+          }
+
+          const csum = document.createElement("span");
+          csum.className = "checksum-tag";
+          csum.textContent = f.short_checksum;
+          csum.title = `SHA-256: ${f.checksum}`;
+          right.appendChild(csum);
+
+          const addBtn = document.createElement("button");
+          addBtn.type = "button";
+          addBtn.className = "small";
+          addBtn.textContent = "Open";
+          addBtn.addEventListener("click", async () => {
+            try {
+              const resp = await fetch("/api/workspace/load-file", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ source_path: f.source_path, rel_path: f.rel_path }),
+              });
+              const data = await resp.json();
+              if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+              if (activeDoc()) activeDoc().content = editor.value;
+              const existingIdx = state.documents.findIndex((d) => d.source_path === data.document.source_path);
+              if (existingIdx >= 0) {
+                state.documents[existingIdx] = data.document;
+                state.activeIndex = existingIdx;
+              } else {
+                state.documents.push(data.document);
+                state.activeIndex = state.documents.length - 1;
+              }
+              editor.value = activeDoc().content;
+              closeModal("modal-library");
+              renderFileList();
+              updateCopySafetyBar();
+              scheduleRender(true);
+            } catch (err) {
+              showError(err.message);
+            }
+          });
+          right.appendChild(addBtn);
+
+          if (folder.deletable) {
+            const rmFileBtn = document.createElement("button");
+            rmFileBtn.type = "button";
+            rmFileBtn.className = "small ghost";
+            rmFileBtn.textContent = "✕";
+            rmFileBtn.title = "Delete uploaded file";
+            rmFileBtn.addEventListener("click", async () => {
+              try {
+                const resp = await fetch("/api/workspace/delete", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ path: f.source_path }),
+                });
+                const data = await resp.json();
+                if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+                state.library = data.library;
+                updateLibraryBadge();
+                renderLibraryModal();
+              } catch (err) {
+                showError(err.message);
+              }
+            });
+            right.appendChild(rmFileBtn);
+          }
+
+          row.appendChild(pathEl);
+          row.appendChild(right);
+          filesWrap.appendChild(row);
+        });
+
+        card.appendChild(filesWrap);
+        list.appendChild(card);
+      });
+
+      if (!list.children.length) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "padding: 20px; text-align: center; font-size: 12px; color: var(--muted);";
+        empty.textContent = folders.length ? "No uploaded files match your filter." : "No uploaded folders or workspace Markdown files found yet.";
+        list.appendChild(empty);
+      }
+      $("library-summary").textContent = `${folders.length} folder(s) · ${shownFiles} file(s) shown`;
+    }
+
+    async function openLibraryModal() {
+      $("library-filter").value = "";
+      await refreshLibrary();
+      renderLibraryModal();
+      openModal("modal-library");
+    }
+
+    $("btn-open-library").addEventListener("click", openLibraryModal);
+    $("btn-refresh-library").addEventListener("click", async () => { await refreshLibrary(); renderLibraryModal(); });
+    $("library-filter").addEventListener("input", renderLibraryModal);
 
     $("btn-add-doc").addEventListener("click", async () => {
       if (activeDoc()) activeDoc().content = editor.value;
@@ -1044,6 +1281,7 @@
         try {
           const res = await syncOpenedToTempDir([newDoc], "notes");
           newDoc = res.docs[0];
+          await refreshLibrary();
         } catch (err) {
           showError(err.message);
         }
@@ -1108,18 +1346,21 @@
           included: true,
         });
       }
+      let importSummary = "";
       if (state.tempDirActive) {
         try {
           const firstRel = loaded[0]?.rel_path || "";
           const folderHint = firstRel.includes("/") ? firstRel.split("/")[0] : "";
           const imported = await syncOpenedToTempDir(loaded, folderHint);
           loaded = imported.docs;
+          importSummary = formatImportSummary(imported.counts);
           if (replaceAll && imported.directory) {
             state.directory = imported.directory;
             if (imported.git) state.git = imported.git;
             updateDirChip();
             updateGitPill();
           }
+          await refreshLibrary();
         } catch (err) {
           showError(err.message);
         }
@@ -1134,12 +1375,13 @@
       editor.value = activeDoc().content;
       renderFileList();
       updateCopySafetyBar();
+      if (importSummary) setStatus(`Imported (${importSummary})`, "ok");
       scheduleRender(true);
     }
 
-    $("btn-upload-doc").addEventListener("click", () => $("file-input").click());
+    $("btn-upload-doc").addEventListener("click", () => { $("file-input").value = ""; $("file-input").click(); });
     $("file-input").addEventListener("change", async (e) => { await loadBrowserFiles(e.target.files, false); e.target.value = ""; });
-    $("btn-open-folder").addEventListener("click", () => $("folder-input").click());
+    $("btn-open-folder").addEventListener("click", () => { $("folder-input").value = ""; $("folder-input").click(); });
     $("folder-input").addEventListener("change", async (e) => { await loadBrowserFiles(e.target.files, true); e.target.value = ""; });
 
     $("btn-open-path").addEventListener("click", () => {
@@ -1206,6 +1448,7 @@
                 updateDirChip();
                 updateGitPill();
               }
+              await refreshLibrary();
             } catch (err) {
               showError(err.message);
             }
@@ -1353,6 +1596,7 @@
     state.directory = data.directory || "";
     state.tempDirActive = Boolean(data.temp_dir_active);
     state.loopback = Boolean(data.loopback);
+    state.library = data.library || { folders: [], total_files: 0 };
     state.git = data.git || state.git;
     state.merge = Boolean(data.merge);
     state.options = data.defaults;
@@ -1360,11 +1604,15 @@
     state.explicitOptions = new Set(cliExplicit);
     restoreUiState(cliExplicit);
 
-    if (!state.loopback) $("btn-open-path").style.display = "none";
+    if (!state.loopback) {
+      $("btn-open-path").style.display = "none";
+      $("btn-open-library").style.display = "none";
+    }
 
     editor.value = activeDoc()?.content || "";
     updateDirChip();
     updateGitPill();
+    updateLibraryBadge();
     renderFileList();
     updateCopySafetyBar();
     renderThemes();

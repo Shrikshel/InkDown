@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
-from datetime import datetime
 import json
 import os
-import re
+import tempfile
 import threading
 import time
 import webbrowser
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,12 +28,20 @@ from .cli import (
     render_source_to_bytes,
 )
 from .themes import PALETTES, list_palettes
+from .workspace_store import (
+    collect_directory_markdowns,
+    delete_library_target,
+    doc_record as _doc_record,
+    find_latest_temp_folder,
+    import_opened_documents,
+    import_opened_documents_with_stats,
+    list_library_folders,
+    safe_rel_path as _safe_rel_path,
+)
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 INDEX_HTML_PATH = WEB_DIR / "index.html"
-
-_IGNORED_DIR_NAMES = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
-_MAX_DIR_FILES = 100
+_ALLOWED_NOTES_STYLES = {"ruled", "dots", "grid", "blank"}
 
 SAMPLE_MARKDOWN = """---
 subtitle: Real-time Print Studio
@@ -96,60 +103,28 @@ def get_default_workspace() -> Path:
 
 
 def get_temp_bind_dir() -> Path | None:
-    """Return configured INKDOWN_TEMP_DIR bind-mount path (creating it if needed), else None."""
-    raw = os.environ.get("INKDOWN_TEMP_DIR", "").strip()
-    if not raw:
-        return None
-    target = Path(raw).expanduser().resolve()
-    target.mkdir(parents=True, exist_ok=True)
-    return target
+    """Return configured INKDOWN_TEMP_DIR, or a persistent local uploads folder unless explicitly disabled."""
+    if "INKDOWN_TEMP_DIR" in os.environ:
+        raw = os.environ["INKDOWN_TEMP_DIR"].strip()
+        if not raw:
+            return None
+        target = Path(raw).expanduser().resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        return target
 
-
-def _safe_rel_path(raw_rel: str, fallback_name: str) -> Path:
-    raw = (raw_rel or fallback_name or "document.md").replace("\\", "/").strip("/")
-    parts = [p for p in raw.split("/") if p and p not in {".", ".."}]
-    if not parts:
-        parts = ["document.md"]
-    if not parts[-1].lower().endswith((".md", ".markdown")):
-        parts[-1] = parts[-1] + ".md"
-    return Path(*parts)
-
-
-def import_opened_documents(
-    files: list[dict[str, Any]],
-    temp_root: Path,
-    *,
-    batch_name: str = "",
-) -> tuple[list[dict[str, Any]], Path]:
-    """Persist browser-opened files or folders into the bind-mounted temp directory."""
-    if not files:
-        raise ValueError("files must be a non-empty list")
-
-    clean_batch = re.sub(r"[^A-Za-z0-9._-]+", "-", batch_name.strip()).strip("-")
-    if not clean_batch:
-        clean_batch = f"opened-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-    batch_dir = (temp_root / clean_batch).resolve()
-    if not batch_dir.is_relative_to(temp_root.resolve()):
-        raise ValueError("Invalid batch directory name")
-    batch_dir.mkdir(parents=True, exist_ok=True)
-
-    imported: list[dict[str, Any]] = []
-    for item in files:
-        if not isinstance(item, dict):
-            raise ValueError("Each file entry must be an object")
-        name = str(item.get("name") or "document.md")
-        rel_input = str(item.get("rel_path") or name)
-        content = str(item.get("content") or "")
-        safe_rel = _safe_rel_path(rel_input, name)
-        if batch_name.strip() and len(safe_rel.parts) > 1 and safe_rel.parts[0] in {clean_batch, batch_name.strip()}:
-            safe_rel = Path(*safe_rel.parts[1:])
-        dest = (batch_dir / safe_rel).resolve()
-        if not dest.is_relative_to(batch_dir):
-            raise ValueError(f"Unsafe file path: {rel_input!r}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(content, encoding="utf-8")
-        imported.append(_doc_record(dest, safe_rel))
-    return imported, batch_dir
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    candidates = [
+        (Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local" / "share")) / "inkdown" / "uploads",
+        Path(tempfile.gettempdir()) / "inkdown-uploads",
+    ]
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+            resolved.mkdir(parents=True, exist_ok=True)
+            return resolved
+        except OSError:
+            continue
+    return None
 
 
 def serialize_themes() -> list[dict[str, str]]:
@@ -171,53 +146,6 @@ def serialize_themes() -> list[dict[str, str]]:
     ]
 
 
-def collect_directory_markdowns(
-    directory: Path,
-    *,
-    recursive: bool = False,
-    limit: int = _MAX_DIR_FILES,
-) -> list[tuple[Path, Path]]:
-    """Collect Markdown files inside directory while skipping hidden/env folders."""
-    resolved_root = directory.expanduser().resolve()
-    if not resolved_root.is_dir():
-        raise FileNotFoundError(f"Directory does not exist: {resolved_root}")
-
-    collected: list[tuple[Path, Path]] = []
-    if not recursive:
-        for entry in sorted(resolved_root.iterdir(), key=lambda p: p.name.lower()):
-            if entry.is_file() and entry.suffix.lower() == ".md" and not entry.name.startswith("."):
-                collected.append((entry, Path(entry.name)))
-                if len(collected) >= limit:
-                    break
-        return collected
-
-    for root, dirs, files in os.walk(resolved_root):
-        dirs[:] = sorted(
-            d for d in dirs if not d.startswith(".") and d not in _IGNORED_DIR_NAMES
-        )
-        root_path = Path(root)
-        for fname in sorted(files, key=str.lower):
-            if fname.lower().endswith(".md") and not fname.startswith("."):
-                full = root_path / fname
-                collected.append((full, full.relative_to(resolved_root)))
-                if len(collected) >= limit:
-                    return collected
-    return collected
-
-
-def _doc_record(path: Path, rel_path: Path) -> dict[str, Any]:
-    text = path.read_text(encoding="utf-8-sig")
-    return {
-        "name": path.name,
-        "rel_path": str(rel_path),
-        "content": text,
-        "original_content": text,
-        "base_url": str(path.parent),
-        "source_path": str(path),
-        "included": True,
-    }
-
-
 def sample_document_record() -> dict[str, Any]:
     """Return the built-in non-disk sample document record."""
     return {
@@ -231,8 +159,12 @@ def sample_document_record() -> dict[str, Any]:
     }
 
 
-def load_initial_documents(args: argparse.Namespace) -> tuple[list[dict[str, Any]], str]:
-    """Load CLI-provided file(s)/directory or auto-load *.md from current directory."""
+def load_initial_documents(
+    args: argparse.Namespace,
+    *,
+    temp_root: Path | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Load CLI inputs, workspace files, latest uploaded temp folder, or built-in sample."""
     inputs = getattr(args, "inputs", None) or []
     recursive = bool(getattr(args, "recursive", False))
 
@@ -251,8 +183,17 @@ def load_initial_documents(args: argparse.Namespace) -> tuple[list[dict[str, Any
 
     workspace = get_default_workspace()
     cwd_matches = collect_directory_markdowns(workspace, recursive=False)
+    if not cwd_matches:
+        cwd_matches = collect_directory_markdowns(workspace, recursive=True)
     if cwd_matches:
         return [_doc_record(full, rel) for full, rel in cwd_matches], str(workspace)
+
+    latest_temp = find_latest_temp_folder(temp_root)
+    if latest_temp is not None:
+        temp_matches = collect_directory_markdowns(latest_temp, recursive=True)
+        if temp_matches:
+            return [_doc_record(full, rel) for full, rel in temp_matches], str(latest_temp)
+
     return [sample_document_record()], str(workspace)
 
 
@@ -549,32 +490,49 @@ def create_server(
     """Create the local HTTP server serving the Web UI, directory loader, and confirmed save/git APIs."""
     loopback = disk_access_enabled(host, bool(getattr(args, "allow_disk_access", False)))
     temp_root = get_temp_bind_dir() if loopback else None
-    initial_docs, initial_dir = load_initial_documents(args)
+    themes_cache = serialize_themes()
+    defaults_cache = serialize_default_options(args)
+    sample_cache = sample_document_record()
     pdf_coordinator = PdfRenderCoordinator()
 
     path_lock = threading.Lock()
-    allowed_source_paths: set[Path] = {
-        Path(doc["source_path"]).resolve()
-        for doc in initial_docs
-        if doc.get("source_path")
-    }
+    allowed_source_paths: set[Path] = set()
+    _, initial_dir = load_initial_documents(args, temp_root=temp_root)
 
-    init_payload = json.dumps(
-        {
+    def _register_docs(docs: list[dict[str, Any]]) -> None:
+        with path_lock:
+            for doc in docs:
+                sp = doc.get("source_path")
+                if sp:
+                    allowed_source_paths.add(Path(sp).resolve())
+
+    def _build_init_payload() -> dict[str, Any]:
+        docs, current_dir = load_initial_documents(args, temp_root=temp_root)
+        _register_docs(docs)
+        library = (
+            list_library_folders(get_default_workspace(), temp_root)
+            if loopback
+            else {"folders": [], "total_files": 0}
+        )
+        for folder in library["folders"]:
+            _register_docs(folder["files"])
+        return {
             "version": __version__,
-            "themes": serialize_themes(),
-            "documents": initial_docs,
-            "sample_document": sample_document_record(),
-            "directory": initial_dir,
+            "themes": themes_cache,
+            "documents": docs,
+            "sample_document": sample_cache,
+            "directory": current_dir,
             "temp_dir_active": temp_root is not None,
             "temp_dir": str(temp_root) if temp_root else "",
             "loopback": loopback,
-            "git": inspect_git_repo(Path(initial_dir)) if loopback else {"available": False, "is_repo": False},
+            "library": library,
+            "git": inspect_git_repo(Path(current_dir)) if loopback else {"available": False, "is_repo": False},
             "merge": bool(getattr(args, "merge", False)),
-            "defaults": serialize_default_options(args),
+            "defaults": defaults_cache,
             "explicit_options": sorted(explicit_cli),
         }
-    ).encode("utf-8")
+
+    _build_init_payload()
 
     def resolve_allowed_source(raw_path: Any) -> Path:
         if not loopback:
@@ -639,7 +597,15 @@ def create_server(
                 js_bytes = (WEB_DIR / "app.js").read_bytes()
                 self._send(HTTPStatus.OK, js_bytes, "application/javascript; charset=utf-8", {"Cache-Control": "no-store"})
             elif path == "/api/init":
-                self._send(HTTPStatus.OK, init_payload, "application/json; charset=utf-8", {"Cache-Control": "no-store"})
+                self._send_json(HTTPStatus.OK, _build_init_payload())
+            elif path == "/api/workspace/library":
+                if not loopback:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Library access is restricted to loopback hosts"})
+                    return
+                library = list_library_folders(get_default_workspace(), temp_root)
+                for folder in library["folders"]:
+                    _register_docs(folder["files"])
+                self._send_json(HTTPStatus.OK, library)
             elif path == "/api/git/status":
                 if not loopback:
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Git status is only available on loopback hosts"})
@@ -692,18 +658,43 @@ def create_server(
                     if not isinstance(raw_files, list) or not raw_files:
                         raise ValueError("files must be a non-empty list")
                     batch_name = str(payload.get("batch_name") or "")
-                    docs, batch_dir = import_opened_documents(raw_files, temp_root, batch_name=batch_name)
-                    with path_lock:
-                        for doc in docs:
-                            allowed_source_paths.add(Path(doc["source_path"]).resolve())
+                    docs, batch_dir, counts = import_opened_documents_with_stats(
+                        raw_files, temp_root, batch_name=batch_name
+                    )
+                    _register_docs(docs)
                     self._send_json(
                         HTTPStatus.OK,
                         {
                             "directory": str(batch_dir),
                             "documents": docs,
+                            "counts": counts,
                             "git": inspect_git_repo(batch_dir),
                         },
                     )
+                    return
+
+                if path == "/api/workspace/load-file":
+                    src = resolve_allowed_source(payload.get("source_path"))
+                    raw_rel = str(payload.get("rel_path") or src.name)
+                    doc = _doc_record(src, Path(raw_rel))
+                    self._send_json(HTTPStatus.OK, {"document": doc})
+                    return
+
+                if path == "/api/workspace/delete":
+                    if not loopback or temp_root is None:
+                        raise PermissionError("Temp library deletion is not enabled on this server")
+                    result = delete_library_target(payload.get("path"), temp_root)
+                    deleted_path = Path(result["deleted"]).resolve()
+                    with path_lock:
+                        allowed_source_paths.difference_update(
+                            {
+                                p
+                                for p in allowed_source_paths
+                                if p == deleted_path or p.is_relative_to(deleted_path)
+                            }
+                        )
+                    library = list_library_folders(get_default_workspace(), temp_root)
+                    self._send_json(HTTPStatus.OK, {"deleted": result, "library": library})
                     return
 
                 if path == "/api/diff":

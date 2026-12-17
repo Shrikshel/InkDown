@@ -779,6 +779,21 @@ class WebUiTests(unittest.TestCase):
                 self.assertEqual(initial_dir, str(ws.resolve()))
                 self.assertEqual([d["name"] for d in docs], ["hello.md"])
 
+        with tempfile.TemporaryDirectory() as tmp:
+            from inkdown.web import get_temp_bind_dir
+
+            xdg = Path(tmp) / "xdg"
+            with patch.dict("os.environ", {"XDG_DATA_HOME": str(xdg)}, clear=False):
+                import os
+
+                os.environ.pop("INKDOWN_TEMP_DIR", None)
+                default_uploads = get_temp_bind_dir()
+                self.assertIsNotNone(default_uploads)
+                self.assertTrue(default_uploads.is_dir())
+
+            with patch.dict("os.environ", {"INKDOWN_TEMP_DIR": ""}):
+                self.assertIsNone(get_temp_bind_dir())
+
     def test_import_opened_documents_sanitizes_paths_and_materializes_in_temp_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             temp_root = Path(tmp)
@@ -881,11 +896,24 @@ class WebUiTests(unittest.TestCase):
                         },
                     )
                     self.assertEqual(status, 200)
+                    self.assertEqual(imported["counts"], {"added": 1, "updated": 0, "unchanged": 0})
                     doc = imported["documents"][0]
                     src_path = Path(doc["source_path"])
                     self.assertTrue(src_path.is_file())
                     self.assertTrue(src_path.resolve().is_relative_to(tmp_dir.resolve()))
                     self.assertEqual(doc["rel_path"], str(Path("sub/a.md")))
+                    self.assertEqual(len(doc["checksum"]), 64)
+
+                    _, reimported = post_json(
+                        "/api/workspace/import",
+                        {
+                            "batch_name": "folder",
+                            "files": [
+                                {"name": "a.md", "rel_path": "folder/sub/a.md", "content": "# Original\n"},
+                            ],
+                        },
+                    )
+                    self.assertEqual(reimported["counts"], {"added": 0, "updated": 0, "unchanged": 1})
 
                     _, diff_data = post_json("/api/diff", {"source_path": str(src_path), "content": "# Edited\n"})
                     self.assertIn("+# Edited", diff_data["diff"])
@@ -1050,6 +1078,97 @@ class WebUiTests(unittest.TestCase):
             self.assertEqual(seen_calls, ["first", "third"])
         finally:
             coord.close()
+
+    def test_library_checksums_dynamic_init_and_delete(self):
+        import json
+        import threading
+        import urllib.error
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_dir = root / "workspace"
+            tmp_dir = root / "tmpbind"
+            ws_dir.mkdir()
+            tmp_dir.mkdir()
+
+            with patch.dict(
+                "os.environ",
+                {
+                    "INKDOWN_WORKSPACE": str(ws_dir),
+                    "INKDOWN_TEMP_DIR": str(tmp_dir),
+                    "INKDOWN_ALLOW_DISK": "1",
+                },
+            ):
+                args = build_parser().parse_args(["--ui", "--no-open"])
+                server = create_server("127.0.0.1", 0, args, set())
+                port = server.server_address[1]
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    def get_json(path: str):
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}") as r:
+                            return r.status, json.loads(r.read().decode("utf-8"))
+
+                    def post_json(path: str, payload: dict):
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{port}{path}",
+                            data=json.dumps(payload).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req) as r:
+                            return r.status, json.loads(r.read().decode("utf-8"))
+
+                    # Empty workspace + empty temp starts with welcome sample
+                    _, init0 = get_json("/api/init")
+                    self.assertEqual([d["name"] for d in init0["documents"]], ["welcome.md"])
+
+                    # Import two folders sharing duplicate content
+                    post_json(
+                        "/api/workspace/import",
+                        {"batch_name": "pack-a", "files": [{"name": "a.md", "content": "# Shared\n"}]},
+                    )
+                    post_json(
+                        "/api/workspace/import",
+                        {"batch_name": "pack-b", "files": [{"name": "b.md", "content": "# Shared\n"}]},
+                    )
+
+                    # Dynamic /api/init picks up latest uploaded folder instead of welcome.md
+                    _, init1 = get_json("/api/init")
+                    self.assertEqual([d["name"] for d in init1["documents"]], ["b.md"])
+                    self.assertEqual(init1["library"]["total_files"], 2)
+                    self.assertEqual(init1["library"]["uploaded_files"], 2)
+
+                    # Even when workspace has README.md, uploaded_files counts only uploaded folders first
+                    (ws_dir / "README.md").write_text("# Repo Readme\n", encoding="utf-8")
+                    _, lib = get_json("/api/workspace/library")
+                    self.assertEqual(lib["uploaded_files"], 2)
+                    self.assertEqual(lib["total_files"], 3)
+                    self.assertEqual(lib["folders"][0]["kind"], "upload")
+                    self.assertEqual(lib["folders"][-1]["kind"], "workspace")
+                    upload_files = [f for folder in lib["folders"] if folder["kind"] == "upload" for f in folder["files"]]
+                    self.assertTrue(all(f["duplicate"] for f in upload_files))
+
+                    # Single file open from library
+                    file_entry = upload_files[0]
+                    _, loaded = post_json(
+                        "/api/workspace/load-file",
+                        {"source_path": file_entry["source_path"], "rel_path": file_entry["rel_path"]},
+                    )
+                    self.assertEqual(loaded["document"]["checksum"], file_entry["checksum"])
+
+                    # Deleting workspace folder is rejected; deleting temp folder succeeds
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        post_json("/api/workspace/delete", {"path": str(ws_dir)})
+                    self.assertEqual(ctx.exception.code, 403)
+                    ctx.exception.close()
+
+                    _, del_res = post_json("/api/workspace/delete", {"path": str(tmp_dir / "pack-a")})
+                    self.assertEqual(del_res["library"]["uploaded_files"], 1)
+                    self.assertEqual(del_res["library"]["total_files"], 2)
+                finally:
+                    server.shutdown()
+                    server.server_close()
 
 
 if __name__ == "__main__":

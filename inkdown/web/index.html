@@ -75,6 +75,7 @@
         <span id="dir-path-label"></span>
       </div>
       <div class="files-toolbar">
+        <button id="btn-open-library" class="small" style="grid-column: span 2;" type="button" title="Browse &amp; manage previously uploaded folders and checksums">Uploaded Library (<span id="library-count">0</span>)</button>
         <button id="btn-open-folder" class="small" type="button" title="Browse folder with OS picker">Open Folder</button>
         <button id="btn-open-path" class="small" type="button" title="Load disk path (keeps local images)">Load Path</button>
         <button id="btn-upload-doc" class="small" type="button">Open .md</button>
@@ -354,6 +355,29 @@
       <div class="modal-foot">
         <button type="button" data-close-modal="modal-git">Close</button>
         <button type="button" class="primary" id="btn-confirm-git-commit" style="display:none;">Stage &amp; Commit File</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Uploaded Library & SHA-256 Checksums -->
+  <div class="modal-backdrop" id="modal-library">
+    <div class="modal" style="width:min(760px, 100%);">
+      <div class="modal-head">
+        <h3>Uploaded Folders &amp; Checksums</h3>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <button type="button" class="small ghost" id="btn-refresh-library">Refresh</button>
+          <button type="button" class="ghost small" data-close-modal="modal-library">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <input id="library-filter" type="text" placeholder="Filter by folder, path, or SHA-256 checksum...">
+        </div>
+        <div class="library-list" id="library-list"></div>
+      </div>
+      <div class="modal-foot">
+        <span id="library-summary" style="margin-right:auto; font-size:11px; color:var(--muted);"></span>
+        <button type="button" data-close-modal="modal-library">Close</button>
       </div>
     </div>
   </div>
