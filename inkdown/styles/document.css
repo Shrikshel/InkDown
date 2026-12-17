@@ -37,6 +37,10 @@ body {
     border-radius: 6px;
     box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
   }
+
+  .document.has-columns {
+    column-fill: balance;
+  }
 }
 
 @media screen and (max-width: 720px) {

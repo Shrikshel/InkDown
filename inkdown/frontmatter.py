@@ -29,6 +29,7 @@ FRONTMATTER_OPTION_KEYS = {
     "no_stamp",
     "no_tint",
     "header",
+    "no_chapter_header",
     "chapter_label",
     "section_label",
     "no_h1_page_break",

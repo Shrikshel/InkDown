@@ -917,8 +917,20 @@ class WebUiTests(unittest.TestCase):
         self.assertIn("--screen-page-min-height: 210mm;", css_a5)
         self.assertIn("--screen-page-padding: 12mm 19mm 14mm 19mm;", css_a5)
         self.assertIn("@media screen {", css_a5)
+        self.assertIn("column-fill: balance;", css_a5)
         self.assertIn("--screen-page-width: 297mm;", css_land)
         self.assertIn("--screen-page-min-height: 210mm;", css_land)
+
+    def test_chapter_header_toggle_and_no_redundant_center_title(self):
+        default_css = build_css(PALETTES["nord"], "compact", "A4", True, True, "Unique Doc Title")
+        self.assertIn("@top-left { content: string(chapter);", default_css)
+        self.assertNotIn("Unique Doc Title", default_css)
+
+        hidden_css = build_css(
+            PALETTES["nord"], "compact", "A4", True, False, "Title", chapter_header=False, duplex=True
+        )
+        self.assertIn("@top-left { content: none; }", hidden_css)
+        self.assertNotIn("@top-right { content: string(chapter);", hidden_css)
 
     def test_pdf_render_coordinator_coalesces_superseded_jobs(self):
         import threading

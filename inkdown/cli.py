@@ -276,6 +276,7 @@ def build_css(
     section_label: bool = False,
     custom_theme_css: str | None = None,
     *,
+    chapter_header: bool = True,
     duplex: bool = False,
     punch_mark: bool = False,
     landscape: bool = False,
@@ -306,10 +307,10 @@ def build_css(
             left_mm = float(metrics["margin_left_mm"])
     base_margin = f"{top_mm:g}mm {right_mm:g}mm {bottom_mm:g}mm {left_mm:g}mm"
 
-    header_rule = (
-        f'@top-center {{ content: "{escaped_title}"; color: var(--muted); font: 8pt var(--font-sans); }}'
-        if header
-        else ""
+    chapter_header_css = (
+        "@top-left { content: string(chapter); color: var(--accent); font: 700 8pt var(--font-sans); }"
+        if chapter_header
+        else "@top-left { content: none; }"
     )
     footer_content = (
         'content: "PAGE " counter(page, decimal-leading-zero) " / " counter(pages, decimal-leading-zero); '
@@ -376,21 +377,31 @@ def build_css(
             if punch_mark
             else ""
         )
+        duplex_right_top = (
+            "@top-left { content: none; } "
+            "@top-right { content: string(chapter); color: var(--accent); font: 700 8pt var(--font-sans); }"
+            if chapter_header
+            else "@top-left { content: none; } @top-right { content: none; }"
+        )
+        duplex_left_top = (
+            "@top-right { content: none; } "
+            "@top-left { content: string(chapter); color: var(--accent); font: 700 8pt var(--font-sans); }"
+            if chapter_header
+            else "@top-right { content: none; } @top-left { content: none; }"
+        )
         duplex_rules = f"""
 @page :right {{
   margin: {top_mm:g}mm {right_mm:g}mm {bottom_mm:g}mm {left_mm + gutter_mm:g}mm;
   {duplex_right_punch}
   {duplex_right_chapter}
-  @top-left {{ content: none; }}
-  @top-right {{ content: string(chapter); color: var(--accent); font: 700 8pt var(--font-sans); }}
+  {duplex_right_top}
   {right_footer}
 }}
 @page :left {{
   margin: {top_mm:g}mm {right_mm + gutter_mm:g}mm {bottom_mm:g}mm {left_mm:g}mm;
   {duplex_left_punch}
   {duplex_left_section}
-  @top-right {{ content: none; }}
-  @top-left {{ content: string(chapter); color: var(--accent); font: 700 8pt var(--font-sans); }}
+  {duplex_left_top}
   {left_footer}
 }}
 """
@@ -427,10 +438,9 @@ def build_css(
   size: {page_size};
   margin: {base_margin};
   {punch_page_rule}
-  @top-left {{ content: string(chapter); color: var(--accent); font: 700 8pt var(--font-sans); }}
+  {chapter_header_css}
   {chapter_margin_rule}
   {section_margin_rule}
-  {header_rule}
   {footer_rule}
 }}
 {duplex_rules}
@@ -508,7 +518,8 @@ def build_parser(defaults: dict[str, Any] | None = None, *, suppress_defaults: b
     add_opt("--mono-font", type=str, help="Monospace font family for code blocks and inline code")
     add_opt("--no-h1-page-break", action="store_true", help="Do not start H1 headings on new pages")
     add_opt("--no-page-numbers", action="store_true", help="Omit page numbers")
-    add_opt("--header", action="store_true", help="Print document title in page header")
+    add_opt("--no-chapter-header", action="store_true", help="Omit the chapter running header on pages 2+")
+    add_opt("--header", action="store_true", help=argparse.SUPPRESS)
     add_opt("--no-tint", dest="no_tint", action="store_true", default=True, help="Keep white page and element backgrounds (default)")
     add_opt("--tint", dest="no_tint", action="store_false", help="Enable tinted page and element backgrounds from the theme")
     add_opt("--light-code", dest="light_code", action="store_true", default=True, help="Use white-background code blocks (default)")
@@ -857,6 +868,7 @@ def _render_document_payload(
         chapter_label=args.chapter_label,
         section_label=args.section_label,
         custom_theme_css=custom_theme_css,
+        chapter_header=not getattr(args, "no_chapter_header", False),
         duplex=args.duplex,
         punch_mark=args.punch_mark,
         landscape=args.landscape,
