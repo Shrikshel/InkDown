@@ -264,9 +264,10 @@
       btn.type = "button";
       btn.className = "swatch" + (state.options.theme === t.id ? " active" : "");
       btn.innerHTML = `
-        <span class="mini-page" style="background:${t.paper}">
-          <span class="mini-bar" style="background:${t.accent}"></span>
-          <span class="mini-code" style="background:${t.code_bg}"></span>
+        <span class="theme-badge" aria-hidden="true">
+          <span class="theme-badge-primary" style="background:${t.accent}"></span>
+          <span class="theme-badge-accent" style="background:${t.code_accent || t.accent_soft}"></span>
+          <span class="theme-badge-code" style="background:${t.code_bg}"></span>
         </span>
         <span class="tname">${t.name}</span>
       `;
